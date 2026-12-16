@@ -1,0 +1,4 @@
+[toolchain]
+# The same pin as Eternal Client, so the shared protocol crate builds alike.
+channel = "nightly-2026-11-17"
+components = ["rustfmt", "clippy"]

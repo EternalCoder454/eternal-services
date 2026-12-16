@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["eternal-friends", "eternal-relay"]
+
+[workspace.dependencies]
+# The wire types live in the client's repository. For a deploy, pin them by
+# git revision instead:
+# eternal-friends-proto = { git = "ssh://git@repository.eterneon.net:2222/eterneon/Eternal-Client.git", rev = "<commit>", features = ["sign"] }
+eternal-friends-proto = { path = "../Eternal Client/eternal-friends-proto", features = ["sign"] }
+ed25519-dalek = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.3"
