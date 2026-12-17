@@ -25,3 +25,21 @@ friends.eterneon.net {
 
 	reverse_proxy 127.0.0.1:8080
 }
+
+telemetry.eterneon.net {
+	# Privacy: never log client IPs for telemetry requests.
+	log {
+		output discard
+	}
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	reverse_proxy unix//run/eternal-telemetry/telemetry.sock
+}

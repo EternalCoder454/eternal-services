@@ -1,0 +1,25 @@
+[package]
+name = "eternal-telemetry"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Eternal Telemetry: privacy-preserving crash, performance, and hardware receiver in Rust + SQLite"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"] }
+clap = { workspace = true }
+mimalloc = { workspace = true }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11"
+socket2 = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

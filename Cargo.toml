@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["eternal-friends", "eternal-relay"]
+members = ["eternal-friends", "eternal-relay", "eternal-telemetry"]
 
 [workspace.dependencies]
 # The wire types live in the client's repository. Keep the local path dependency
