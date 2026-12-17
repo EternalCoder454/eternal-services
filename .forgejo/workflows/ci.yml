@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-and-lint:
+    runs-on: rust-linux
+    steps:
+      - name: Checkout repositories
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" "https://x-access-token:${FORGEJO_TOKEN}@repository.eterneon.net/${GITHUB_REPOSITORY}.git" eternal-services
+          git clone --depth 1 "https://repository.eterneon.net/eterneon/Eternal-Client.git" "Eternal Client"
+
+      - name: Test and lint eternal-telemetry & eternal-relay
+        working-directory: eternal-services
+        run: |
+          cargo test -p eternal-telemetry -p eternal-relay
+          cargo clippy -p eternal-telemetry -p eternal-relay --all-targets -- -D warnings
+
+      - name: Test and lint eternal-friends (when proto matches)
+        working-directory: eternal-services
+        run: |
+          if grep -q "SendDirectMessage" "../Eternal Client/eternal-friends-proto/src/lib.rs"; then
+            cargo test -p eternal-friends
+            cargo clippy -p eternal-friends --all-targets -- -D warnings
+          else
+            echo "Skipping eternal-friends until Eternal-Client pushes updated eternal-friends-proto"
+          fi
