@@ -18,6 +18,7 @@ use ed25519_dalek::SigningKey;
 use eternal_friends::auth::hash_token;
 use eternal_friends::db::Db;
 use eternal_friends::{App, Config, now};
+use eternal_friends_proto::e2ee::{IdentityKeyPair, encrypt_dm, encrypt_group};
 use eternal_friends_proto::{
     Activity, ClientMessage, InviteTarget, Privacy, ServerMessage,
 };
@@ -328,16 +329,20 @@ async fn bench_live_ws(dir: &std::path::Path) {
     let base_count = delivered.load(std::sync::atomic::Ordering::Relaxed);
     let dm_frame_target = base_count + expected_dm_frames;
 
+    let bench_key = IdentityKeyPair::generate().unwrap();
+    let bench_pub = bench_key.public_key_bytes();
     let start = Instant::now();
     let mut real_dm_tasks = Vec::with_capacity(n_users);
     for (idx, mut sink) in sinks.into_iter().enumerate() {
         if idx < real_dm_senders {
+            let from_uuid = uuid_for(idx);
             let to_uuid = uuid_for((idx + 1) % n_users);
+            let env = encrypt_dm(&bench_key, &from_uuid, &to_uuid, &bench_pub, "persisted E2EE DM payload hello friend!").unwrap();
             real_dm_tasks.push(tokio::spawn(async move {
                 for k in 0..real_dm_each {
                     let msg = ClientMessage::SendDirectMessage {
                         to_uuid: to_uuid.clone(),
-                        text: format!("persisted DM payload #{k} hello friend!"),
+                        text: env.clone(),
                         nonce: k as u32,
                     };
                     let text = serde_json::to_string(&msg).unwrap();
@@ -387,11 +392,15 @@ async fn bench_live_ws(dir: &std::path::Path) {
     for (idx, mut sink) in sinks.into_iter().enumerate() {
         if idx % 10 == 0 && (idx / 10) < n_groups {
             let gid = group_ids[idx / 10].clone();
+            let member_ids: Vec<String> = (idx..(idx + 10)).map(uuid_for).collect();
+            let recips: Vec<(&str, [u8; 32])> =
+                member_ids.iter().map(|u| (u.as_str(), bench_pub)).collect();
+            let genv = encrypt_group(&bench_key, &member_ids[0], &gid, &recips, "squad E2EE message let's go!").unwrap();
             grp_tasks.push(tokio::spawn(async move {
                 for k in 0..msgs_per_group {
                     let msg = ClientMessage::SendGroupMessage {
                         group_id: gid.clone(),
-                        text: format!("squad message #{k} let's go!"),
+                        text: genv.clone(),
                         nonce: k as u32,
                     };
                     let text = serde_json::to_string(&msg).unwrap();
@@ -677,13 +686,23 @@ async fn bench_dm_latency(dir: &std::path::Path) {
         .is_ok()
     {}
 
-    // Warmup 2 DMs, then measure 10 DMs (stays under 15 chat msgs / 10s limit!)
+    // Warmup 2 DMs, then measure 10 real E2EE DMs (stays under 15 chat msgs / 10s limit!)
+    let key_a = IdentityKeyPair::generate().unwrap();
+    let key_b = IdentityKeyPair::generate().unwrap();
     let mut recv_us = Vec::with_capacity(10);
     let mut ack_us = Vec::with_capacity(10);
     for i in 0..12u32 {
+        let ct = encrypt_dm(
+            &key_a,
+            &a_uuid,
+            &b_uuid,
+            &key_b.public_key_bytes(),
+            &format!("ping E2EE latency check #{i}"),
+        )
+        .unwrap();
         let msg = ClientMessage::SendDirectMessage {
             to_uuid: b_uuid.clone(),
-            text: format!("ping latency check #{i}"),
+            text: ct,
             nonce: i,
         };
         let payload = serde_json::to_string(&msg).unwrap();

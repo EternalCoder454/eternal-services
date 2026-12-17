@@ -12,6 +12,9 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use ed25519_dalek::SigningKey;
 use eternal_friends::{App, Config, db::Db};
+use eternal_friends_proto::e2ee::{
+    IdentityKeyPair, decrypt_dm, decrypt_group, encrypt_dm, encrypt_group, parse_public_key_hex,
+};
 use eternal_friends_proto::{
     Activity, ChallengeRequest, ChallengeResponse, ClientMessage, ErrorCode, InviteTarget, Privacy,
     RelayRole, RoomAccess, ServerMessage, Status, VerifyRequest, VerifyResponse, sign,
@@ -853,15 +856,53 @@ async fn unix_domain_socket_serves_health_and_cleans_up_on_shutdown() {
 }
 
 #[tokio::test]
-async fn direct_messages_persist_paginate_track_unreads_and_sanitize() {
+async fn direct_messages_enforce_e2ee_persist_paginate_and_track_unreads() {
     let w = start().await;
     let (mut a, mut b) = befriend(&w).await;
     let c = w.connect(CAROL).await;
 
+    // Publish X25519 identity keys and verify online friend broadcast + key directory lookup.
+    let key_a = IdentityKeyPair::generate().unwrap();
+    let key_b = IdentityKeyPair::generate().unwrap();
+    a.send(ClientMessage::SetIdentityKey {
+        public_key: key_a.public_key_hex(),
+    })
+    .await;
+    let pushed_key = b
+        .until(|m| match m {
+            ServerMessage::IdentityKeyUpdated { uuid, public_key } => Some((uuid, public_key)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(pushed_key, (hyphen(ALICE.0), key_a.public_key_hex()));
+
+    b.send(ClientMessage::SetIdentityKey {
+        public_key: key_b.public_key_hex(),
+    })
+    .await;
+    let _ = a
+        .until(|m| matches!(m, ServerMessage::IdentityKeyUpdated { .. }).then_some(()))
+        .await;
+
+    a.send(ClientMessage::RequestIdentityKeys {
+        uuids: vec![hyphen(BOB.0)],
+    })
+    .await;
+    let fetched = a
+        .until(|m| match m {
+            ServerMessage::IdentityKeys { keys } => Some(keys),
+            _ => None,
+        })
+        .await;
+    assert_eq!(fetched.len(), 1);
+    let bob_pub = parse_public_key_hex(&fetched[0].public_key).unwrap();
+    assert_eq!(bob_pub, key_b.public_key_bytes());
+
     // Non-friend DM is rejected with NotFriends.
+    let fake_env = encrypt_dm(&key_a, &hyphen(ALICE.0), &hyphen(CAROL.0), &bob_pub, "stranger").unwrap();
     a.send(ClientMessage::SendDirectMessage {
         to_uuid: hyphen(CAROL.0),
-        text: "stranger".into(),
+        text: fake_env,
         nonce: 1,
     })
     .await;
@@ -873,10 +914,27 @@ async fn direct_messages_persist_paginate_track_unreads_and_sanitize() {
         .await;
     assert_eq!(rej, (1, ErrorCode::NotFriends));
 
-    // Minecraft formatting code `§` and control chars are stripped; valid DM succeeds.
+    // Plaintext DM MUST be rejected by the server (zero-knowledge enforcement!).
     a.send(ClientMessage::SendDirectMessage {
         to_uuid: hyphen(BOB.0),
-        text: "  §cHello\r\n Bob!  ".into(),
+        text: "unencrypted secret".into(),
+        nonce: 100,
+    })
+    .await;
+    let pt_rej = a
+        .until(|m| match m {
+            ServerMessage::DirectMessageRejected { nonce, code, .. } => Some((nonce, code)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(pt_rej, (100, ErrorCode::BadMessage));
+
+    // Real E2EE DM succeeds: server only sees opaque ciphertext, both Alice & Bob decrypt.
+    let ct1 = encrypt_dm(&key_a, &hyphen(ALICE.0), &hyphen(BOB.0), &bob_pub, "Hello Bob!").unwrap();
+    assert!(!ct1.contains("Hello Bob!"));
+    a.send(ClientMessage::SendDirectMessage {
+        to_uuid: hyphen(BOB.0),
+        text: ct1.clone(),
         nonce: 2,
     })
     .await;
@@ -887,7 +945,7 @@ async fn direct_messages_persist_paginate_track_unreads_and_sanitize() {
         })
         .await;
     assert_eq!(sent.1, 2);
-    assert_eq!(sent.0.text, "cHello Bob!");
+    assert_eq!(sent.0.text, ct1);
     assert!(sent.0.sent_at > 1_000_000_000_000); // Unix ms
 
     let (recv_msg, from_name) = b
@@ -900,11 +958,23 @@ async fn direct_messages_persist_paginate_track_unreads_and_sanitize() {
         .await;
     assert_eq!(from_name, "Alice");
     assert_eq!(recv_msg, sent.0);
+    assert_eq!(
+        decrypt_dm(
+            &key_b,
+            &recv_msg.from_uuid,
+            &recv_msg.to_uuid,
+            &key_a.public_key_bytes(),
+            &recv_msg.text,
+        )
+        .unwrap(),
+        "Hello Bob!"
+    );
 
-    // Second message to verify unread counts + history ordering (oldest first).
+    // Second message to verify unread counts + history ordering (oldest first) + decryption.
+    let ct2 = encrypt_dm(&key_a, &hyphen(ALICE.0), &hyphen(BOB.0), &bob_pub, "second").unwrap();
     a.send(ClientMessage::SendDirectMessage {
         to_uuid: hyphen(BOB.0),
-        text: "second".into(),
+        text: ct2,
         nonce: 3,
     })
     .await;
@@ -944,7 +1014,7 @@ async fn direct_messages_persist_paginate_track_unreads_and_sanitize() {
         .await;
     assert_eq!(unread[0].count, 1);
 
-    // History returns oldest-first and supports cursor pagination (`before`).
+    // History returns oldest-first ciphertext and supports cursor pagination (`before`).
     b.send(ClientMessage::RequestDirectHistory {
         with_uuid: hyphen(ALICE.0),
         before: None,
@@ -960,6 +1030,17 @@ async fn direct_messages_persist_paginate_track_unreads_and_sanitize() {
     assert_eq!(hist.len(), 2);
     assert_eq!(hist[0].id, sent.0.id);
     assert_eq!(hist[1].id, msg2.id);
+    assert_eq!(
+        decrypt_dm(
+            &key_b,
+            &hist[1].from_uuid,
+            &hist[1].to_uuid,
+            &key_a.public_key_bytes(),
+            &hist[1].text,
+        )
+        .unwrap(),
+        "second"
+    );
 
     b.send(ClientMessage::RequestDirectHistory {
         with_uuid: hyphen(ALICE.0),
@@ -977,10 +1058,11 @@ async fn direct_messages_persist_paginate_track_unreads_and_sanitize() {
     assert_eq!(older[0].id, sent.0.id);
 
     // Rate limiting kicks in after CHAT_MSGS_PER_10S messages.
+    let spam_ct = encrypt_dm(&key_a, &hyphen(ALICE.0), &hyphen(BOB.0), &bob_pub, "spam").unwrap();
     for n in 4..=(eternal_friends::hub::CHAT_MSGS_PER_10S as u32 + 5) {
         a.send(ClientMessage::SendDirectMessage {
             to_uuid: hyphen(BOB.0),
-            text: format!("spam {n}"),
+            text: spam_ct.clone(),
             nonce: n,
         })
         .await;
@@ -1107,11 +1189,43 @@ async fn group_chats_enforce_max_10_members_fanout_history_and_lifecycle() {
         .await;
     assert_eq!(owner.error().await, ErrorCode::GroupFull);
 
-    // Group messaging: send, fan-out to other members, unread count, mark read, history.
+    // Plaintext group message MUST be rejected by the server.
     owner
         .send(ClientMessage::SendGroupMessage {
             group_id: group.id.clone(),
-            text: "ready for dungeon?".into(),
+            text: "unencrypted group chat".into(),
+            nonce: 8,
+        })
+        .await;
+    let pt_grp_rej = owner
+        .until(|m| match m {
+            ServerMessage::GroupMessageRejected { nonce: 8, code, .. } => Some(code),
+            _ => None,
+        })
+        .await;
+    assert_eq!(pt_grp_rej, ErrorCode::BadMessage);
+
+    // Group E2EE messaging: encrypt for all 10 members, fan-out, decrypt on both members.
+    let gkeys: Vec<IdentityKeyPair> = (0..10)
+        .map(|_| IdentityKeyPair::generate().unwrap())
+        .collect();
+    let recip_slice: Vec<(&str, [u8; 32])> = (0..10)
+        .map(|i| (uuids[i].as_str(), gkeys[i].public_key_bytes()))
+        .collect();
+    let gct = encrypt_group(
+        &gkeys[0],
+        &uuids[0],
+        &group.id,
+        &recip_slice,
+        "ready for dungeon?",
+    )
+    .unwrap();
+    assert!(!gct.contains("ready for dungeon?"));
+
+    owner
+        .send(ClientMessage::SendGroupMessage {
+            group_id: group.id.clone(),
+            text: gct.clone(),
             nonce: 9,
         })
         .await;
@@ -1121,7 +1235,7 @@ async fn group_chats_enforce_max_10_members_fanout_history_and_lifecycle() {
             _ => None,
         })
         .await;
-    assert_eq!(sent.text, "ready for dungeon?");
+    assert_eq!(sent.text, gct);
     assert_eq!(sent.from_name, "GUser0");
 
     let recv1 = member1
@@ -1138,6 +1252,30 @@ async fn group_chats_enforce_max_10_members_fanout_history_and_lifecycle() {
         .await;
     assert_eq!(recv1, sent);
     assert_eq!(recv2, sent);
+    assert_eq!(
+        decrypt_group(
+            &gkeys[1],
+            &uuids[1],
+            &group.id,
+            &recv1.from_uuid,
+            &gkeys[0].public_key_bytes(),
+            &recv1.text,
+        )
+        .unwrap(),
+        "ready for dungeon?"
+    );
+    assert_eq!(
+        decrypt_group(
+            &gkeys[2],
+            &uuids[2],
+            &group.id,
+            &recv2.from_uuid,
+            &gkeys[0].public_key_bytes(),
+            &recv2.text,
+        )
+        .unwrap(),
+        "ready for dungeon?"
+    );
 
     member1.send(ClientMessage::RequestGroupUnreadCounts).await;
     let gunread = member1

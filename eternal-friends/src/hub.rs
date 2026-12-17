@@ -34,9 +34,10 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use eternal_friends_proto::{
     Activity, ClientMessage, DM_HISTORY_PAGE, ErrorCode, Friend, GROUP_HISTORY_PAGE, GroupId,
-    INVITE_TTL_SECS, InviteTarget, MAX_DM_CHARS, MAX_FRIENDS, MAX_GROUP_MEMBERS,
-    MAX_GROUP_NAME_CHARS, MAX_REQUESTS_PER_HOUR, MAX_ROOM_GUESTS, PlayerId, Privacy, RelayRole,
-    RelayTicket, RoomAccess, RoomId, ServerMessage, Status, is_private_address, sign,
+    INVITE_TTL_SECS, InviteTarget, MAX_FRIENDS, MAX_GROUP_MEMBERS, MAX_GROUP_NAME_CHARS,
+    MAX_KEY_REQUEST, MAX_REQUESTS_PER_HOUR, MAX_ROOM_GUESTS, PlayerId, Privacy, RelayRole,
+    RelayTicket, RoomAccess, RoomId, ServerMessage, Status, is_private_address, is_valid_e2ee_dm,
+    is_valid_e2ee_group, is_valid_identity_key, sign,
 };
 use serde::Serialize;
 use tokio::sync::{Notify, watch};
@@ -485,49 +486,6 @@ fn sanitize_text(s: &str, max_chars: usize) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
-}
-
-/// Sanitizes a DM or group chat message: forbids control characters and Minecraft's `§`,
-/// trims whitespace, and enforces `1..=MAX_DM_CHARS`.
-fn sanitize_chat_text(raw: &str) -> Result<String, &'static str> {
-    if raw.len() > MAX_DM_CHARS * 4 + 64 {
-        return Err("message too long");
-    }
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| !c.is_control() && c != '\u{00A7}')
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        return Err("empty message");
-    }
-    if trimmed.chars().count() > MAX_DM_CHARS {
-        return Err("message too long");
-    }
-    Ok(trimmed.to_owned())
-}
-
-/// Zero-allocation fast path for [`sanitize_chat_text`]: reuses `raw` in place
-/// when it contains no control characters, no `§`, and no outer whitespace.
-fn sanitize_chat_text_owned(raw: String) -> Result<String, &'static str> {
-    if raw.len() > MAX_DM_CHARS * 4 + 64 {
-        return Err("message too long");
-    }
-    // Unicode control chars (Cc) are strictly 0x00..=0x1F, 0x7F, and U+0080..=U+009F
-    // (UTF-8 lead byte 0xC2); Minecraft's `§` (U+00A7) also starts with 0xC2.
-    let needs_clean = raw.bytes().any(|b| b < 0x20 || b == 0x7f || b == 0xc2)
-        || raw.starts_with(char::is_whitespace)
-        || raw.ends_with(char::is_whitespace);
-    if !needs_clean {
-        if raw.is_empty() {
-            return Err("empty message");
-        }
-        if raw.chars().count() > MAX_DM_CHARS {
-            return Err("message too long");
-        }
-        return Ok(raw);
-    }
-    sanitize_chat_text(&raw)
 }
 
 /// Sanitizes a group chat name: forbids control characters and `§`, trims whitespace,
@@ -1329,10 +1287,12 @@ fn dispatch_direct_message<'a>(
         };
         return reject(code, msg);
     }
-    let text = match sanitize_chat_text_owned(text) {
-        Ok(s) => s,
-        Err(msg) => return reject(ErrorCode::BadMessage, msg),
-    };
+    if !is_valid_e2ee_dm(&text) {
+        return reject(
+            ErrorCode::BadMessage,
+            "direct messages must be end-to-end encrypted",
+        );
+    }
 
     let sent_at = now_ms();
 
@@ -1451,10 +1411,12 @@ fn dispatch_group_message<'a>(
     if !members.contains(&me_id) {
         return reject(ErrorCode::NotInGroup, "you are not in that group");
     }
-    let text = match sanitize_chat_text_owned(text) {
-        Ok(s) => s,
-        Err(msg) => return reject(ErrorCode::BadMessage, msg),
-    };
+    if !is_valid_e2ee_group(&text) {
+        return reject(
+            ErrorCode::BadMessage,
+            "group messages must be end-to-end encrypted",
+        );
+    }
     let sent_at = now_ms();
 
     let fallback_name;
@@ -1949,10 +1911,12 @@ fn handle_with_entry(
                 };
                 return reject(code, msg);
             }
-            let text = match sanitize_chat_text_owned(text) {
-                Ok(s) => s,
-                Err(msg) => return reject(ErrorCode::BadMessage, msg),
-            };
+            if !is_valid_e2ee_dm(&text) {
+                return reject(
+                    ErrorCode::BadMessage,
+                    "direct messages must be end-to-end encrypted",
+                );
+            }
             let from_name = resolve_username(app, me, me_online)?;
             let dm = app.db.add_direct_message(me, &to_uuid, &text, now_ms())?;
             let msg_ref = DirectMessageRef {
@@ -2231,10 +2195,12 @@ fn handle_with_entry(
             if !me_id.is_some_and(|id| members.contains(&id)) {
                 return reject(ErrorCode::NotInGroup, "you are not in that group");
             }
-            let text = match sanitize_chat_text_owned(text) {
-                Ok(s) => s,
-                Err(msg) => return reject(ErrorCode::BadMessage, msg),
-            };
+            if !is_valid_e2ee_group(&text) {
+                return reject(
+                    ErrorCode::BadMessage,
+                    "group messages must be end-to-end encrypted",
+                );
+            }
             let from_name = resolve_username(app, me, me_online)?;
             let gm = app
                 .db
@@ -2292,6 +2258,33 @@ fn handle_with_entry(
         ClientMessage::RequestGroupUnreadCounts => {
             let unread = app.db.group_unread_counts(me)?;
             reply(ServerMessage::GroupUnreadCounts { unread });
+        }
+        ClientMessage::SetIdentityKey { public_key } => {
+            if !is_valid_identity_key(&public_key) {
+                return fail(ErrorCode::BadMessage, "invalid identity key");
+            }
+            app.db.set_identity_key(me, &public_key)?;
+            if let Some(o) = me_online {
+                let friends = Arc::clone(&o.lock_state().friends);
+                if !friends.is_empty()
+                    && let Some(frame) = encode(&ServerMessage::IdentityKeyUpdated {
+                        uuid: me.to_owned(),
+                        public_key,
+                    })
+                {
+                    app.hub.broadcast_frame_ids(&friends, &frame);
+                }
+            }
+        }
+        ClientMessage::RequestIdentityKeys { uuids } => {
+            let mut valid = Vec::with_capacity(uuids.len().min(MAX_KEY_REQUEST));
+            for u in uuids.into_iter().take(MAX_KEY_REQUEST) {
+                if valid_uuid(&u) {
+                    valid.push(u);
+                }
+            }
+            let keys = app.db.identity_keys(&valid)?;
+            reply(ServerMessage::IdentityKeys { keys });
         }
     }
     Ok(())
@@ -2518,19 +2511,5 @@ mod tests {
             })
             .unwrap()
         );
-    }
-
-    #[test]
-    fn sanitize_chat_fast_path_matches_slow_path() {
-        assert_eq!(
-            sanitize_chat_text_owned("Hello world! 🚀".into()),
-            Ok("Hello world! 🚀".into())
-        );
-        assert_eq!(
-            sanitize_chat_text_owned("  §cHi\r\n!  ".into()),
-            Ok("cHi!".into())
-        );
-        assert!(sanitize_chat_text_owned("   ".into()).is_err());
-        assert!(sanitize_chat_text_owned("\u{0085}hi".into()).unwrap() == "hi");
     }
 }

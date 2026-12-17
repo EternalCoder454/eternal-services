@@ -28,5 +28,6 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.11"
 
 [dev-dependencies]
+eternal-friends-proto = { path = "../../Eternal Client/eternal-friends-proto", features = ["sign", "e2ee"] }
 futures-util = "0.3"
 tokio-tungstenite = "0.30"

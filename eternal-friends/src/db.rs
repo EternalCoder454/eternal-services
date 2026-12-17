@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use eternal_friends_proto::{
     DirectMessage, GroupInfo, GroupMessage, GroupUnreadCount, MAX_GROUP_MEMBERS,
-    MAX_GROUPS_PER_PLAYER, Player, PlayerId, Privacy, UnreadCount,
+    MAX_GROUPS_PER_PLAYER, Player, PlayerId, PlayerKey, Privacy, UnreadCount,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::oneshot;
@@ -301,7 +301,8 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS players (
     uuid TEXT PRIMARY KEY,
     username TEXT NOT NULL,
-    privacy TEXT NOT NULL DEFAULT 'all'
+    privacy TEXT NOT NULL DEFAULT 'all',
+    identity_key TEXT
 );
 CREATE INDEX IF NOT EXISTS players_name ON players (username COLLATE NOCASE);
 -- One row per friendship, low uuid first.
@@ -423,6 +424,8 @@ fn configure_writer(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "mmap_size", 134_217_728)?;
     conn.execute_batch(SCHEMA)?;
+    // Idempotent migration for existing databases created before E2EE identity keys.
+    let _ = conn.execute("ALTER TABLE players ADD COLUMN identity_key TEXT", []);
     Ok(())
 }
 
@@ -661,6 +664,37 @@ impl Db {
         let mut st = c.prepare_cached("UPDATE players SET privacy = ?2 WHERE uuid = ?1")?;
         st.execute(params![uuid, privacy.as_str()])?;
         Ok(())
+    }
+
+    /// Stores a player's public X25519 identity key (64 lowercase hex chars).
+    /// Private keys never leave the client.
+    pub fn set_identity_key(&self, uuid: &str, public_key: &str) -> rusqlite::Result<()> {
+        let c = self.write();
+        let mut st = c.prepare_cached("UPDATE players SET identity_key = ?2 WHERE uuid = ?1")?;
+        st.execute(params![uuid, public_key])?;
+        Ok(())
+    }
+
+    /// Fetches public X25519 identity keys for the requested player UUIDs under
+    /// one reader connection acquisition.
+    pub fn identity_keys(&self, uuids: &[String]) -> rusqlite::Result<Vec<PlayerKey>> {
+        let c = self.read();
+        let mut st = c.prepare_cached(
+            "SELECT identity_key FROM players WHERE uuid = ?1 AND identity_key IS NOT NULL",
+        )?;
+        let mut out = Vec::with_capacity(uuids.len());
+        for uuid in uuids {
+            if let Some(public_key) = st
+                .query_row(params![uuid], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                out.push(PlayerKey {
+                    uuid: uuid.clone(),
+                    public_key,
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub fn relation(&self, me: &str, other: &str) -> rusqlite::Result<Relation> {
