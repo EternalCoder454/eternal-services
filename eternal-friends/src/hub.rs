@@ -1,18 +1,28 @@
 //! The WebSocket hub: who is online and doing what, friend requests,
 //! invites, and shared worlds.
 //!
-//! One connection per player; a newer one replaces the older. Every change to
-//! a player's lists is answered with a fresh `Snapshot` to both sides, so a
-//! client never patches its lists by hand. Presence goes to online friends,
-//! filtered by the player's privacy here, never on the client.
+//! Architecture:
+//! - 64-shard lock-striped `ShardedOnline` (SipHash-1-3) prevents connect/
+//!   disconnect storms from blocking concurrent broadcasts or snapshots.
+//! - Each WebSocket runs in a **single** Tokio task (no `socket.split()`
+//!   `BiLock`, half the tasks and lower per-connection RAM), coalescing up to
+//!   32 outbound frames per TCP flush syscall.
+//! - Outbound frames are serialized once into zero-copy `Utf8Bytes` over
+//!   bounded per-user channels (`OUTBOUND_CAPACITY`), with `Arc<[PlayerId]>`
+//!   Copy-on-Write friend caches for zero-allocation presence/chat fan-out.
+//! - Defense-in-depth: per-IP WS upgrade rate limit, per-IP concurrent WS cap
+//!   (RAII lease), global WS cap, strict UUID/room_id validation, and string
+//!   length + control-character sanitization.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use eternal_friends_proto::{
@@ -21,30 +31,231 @@ use eternal_friends_proto::{
     RoomId, ServerMessage, Status, is_private_address, sign,
 };
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, watch};
 
-use crate::db::Relation;
-use crate::{App, now, random_hex};
+use crate::db::{Relation, SnapshotLists};
+use crate::rate_limit::RateLimiter;
+use crate::{App, PeerAddr, now, random_hex};
 
 /// A text frame larger than this closes the connection.
 const MAX_MESSAGE: usize = 16 * 1024;
+/// Per-connection WebSocket read/write buffer size (default tungstenite is 128 KiB).
+const WS_BUFFER_SIZE: usize = 4 * 1024;
+/// Upper bound on buffered outbound bytes before flushing.
+const WS_MAX_WRITE_BUFFER: usize = 32 * 1024;
+/// Maximum queued outbound frames per connection before backpressure drops frames.
+const OUTBOUND_CAPACITY: usize = 256;
+/// Maximum frames fed into the WebSocket write buffer before flushing once.
+const WRITE_BATCH_MAX: usize = 32;
 /// Messages a player may send per 10 seconds.
 const MESSAGES_PER_10S: usize = 60;
 /// Invites a player may send per minute.
 const INVITES_PER_MINUTE: usize = 10;
+/// Maximum tracked UUIDs in the friend-request rate limiter before pruning.
+const MAX_TRACKED_PLAYERS: usize = 100_000;
+/// Concurrent WebSocket connections allowed per client IP.
+pub const MAX_WS_PER_IP: usize = 32;
+/// Hard ceiling on total concurrent WebSocket connections.
+pub const MAX_WS_TOTAL: usize = 50_000;
+/// Disconnect a connection after this many unparseable JSON frames.
+const MAX_BAD_FRAMES: u32 = 10;
+/// Disconnect a stalled consumer after this many consecutive dropped outbound frames.
+const MAX_DROPPED_FRAMES: u32 = 16;
+/// Maximum display name length for server/world names.
+const MAX_DISPLAY_LEN: usize = 64;
+/// Maximum server address length (RFC 1035 hostname + `:port`).
+const MAX_ADDR_LEN: usize = 255;
 /// How long a relay ticket is good for connecting.
 const TICKET_TTL_SECS: u64 = 120;
 const PING_EVERY: Duration = Duration::from_secs(30);
 /// No frame (a pong counts) for this long closes the connection.
 const IDLE_LIMIT: Duration = Duration::from_secs(90);
 
-struct Online {
-    conn: u64,
-    tx: mpsc::UnboundedSender<ServerMessage>,
+const ONLINE_SHARDS: usize = 64;
+const IP_SHARDS: usize = 16;
+
+struct UserState {
     privacy: Privacy,
     activity: Option<Activity>,
-    recent: Vec<u64>,
-    invites_sent: Vec<u64>,
+    /// Copy-on-Write friend UUID slice: zero heap allocations on fan-out.
+    friends: Arc<[PlayerId]>,
+    recent: VecDeque<u64>,
+    invites_sent: VecDeque<u64>,
+}
+
+struct Online {
+    conn: u64,
+    tx: mpsc::Sender<Utf8Bytes>,
+    username: String,
+    state: Mutex<UserState>,
+    dropped_frames: AtomicU32,
+    kick: Notify,
+}
+
+impl Online {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, UserState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn try_send_frame(&self, frame: Utf8Bytes) {
+        match self.tx.try_send(frame) {
+            Ok(()) => {
+                if self.dropped_frames.load(Ordering::Relaxed) != 0 {
+                    self.dropped_frames.store(0, Ordering::Relaxed);
+                }
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if self.dropped_frames.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_DROPPED_FRAMES {
+                    self.kick.notify_one();
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+}
+
+struct ShardedOnline {
+    hasher: RandomState,
+    shards: [RwLock<HashMap<PlayerId, Arc<Online>>>; ONLINE_SHARDS],
+    count: AtomicUsize,
+}
+
+impl Default for ShardedOnline {
+    fn default() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ShardedOnline {
+    fn idx(&self, uuid: &str) -> usize {
+        (self.hasher.hash_one(uuid) as usize) & (ONLINE_SHARDS - 1)
+    }
+
+    fn get(&self, uuid: &str) -> Option<Arc<Online>> {
+        self.shards[self.idx(uuid)]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .cloned()
+    }
+
+    fn contains(&self, uuid: &str) -> bool {
+        self.shards[self.idx(uuid)]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(uuid)
+    }
+
+    fn insert(&self, uuid: PlayerId, entry: Arc<Online>) -> Option<Arc<Online>> {
+        let mut shard = self.shards[self.idx(&uuid)]
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let old = shard.insert(uuid, entry);
+        if old.is_none() {
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+        old
+    }
+
+    fn remove_if_conn(&self, uuid: &str, conn: u64) -> Option<Arc<Online>> {
+        let mut shard = self.shards[self.idx(uuid)]
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if shard.get(uuid).is_some_and(|o| o.conn == conn) {
+            let old = shard.remove(uuid);
+            if old.is_some() {
+                self.count.fetch_sub(1, Ordering::Relaxed);
+            }
+            old
+        } else {
+            None
+        }
+    }
+
+    fn clear(&self) {
+        for shard in &self.shards {
+            shard.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        self.count.store(0, Ordering::Relaxed);
+    }
+
+    fn len(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+}
+
+/// 16-shard per-IP active WebSocket counter with RAII release.
+struct IpTracker {
+    hasher: RandomState,
+    shards: [Mutex<HashMap<IpAddr, usize>>; IP_SHARDS],
+    total: AtomicUsize,
+}
+
+impl Default for IpTracker {
+    fn default() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            total: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl IpTracker {
+    fn idx(&self, ip: IpAddr) -> usize {
+        (self.hasher.hash_one(ip) as usize) & (IP_SHARDS - 1)
+    }
+
+    fn try_acquire(&self, ip: IpAddr, max_per_ip: usize, max_total: usize) -> bool {
+        let prev = self.total.fetch_add(1, Ordering::Relaxed);
+        if prev >= max_total {
+            self.total.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        let mut shard = self.shards[self.idx(ip)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = shard.entry(ip).or_insert(0);
+        if *count >= max_per_ip {
+            if *count == 0 {
+                shard.remove(&ip);
+            }
+            drop(shard);
+            self.total.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    fn release(&self, ip: IpAddr) {
+        let mut shard = self.shards[self.idx(ip)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = shard.get_mut(&ip) {
+            if *count <= 1 {
+                shard.remove(&ip);
+            } else {
+                *count -= 1;
+            }
+        }
+        self.total.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct IpLease {
+    app: Arc<App>,
+    ip: IpAddr,
+}
+
+impl Drop for IpLease {
+    fn drop(&mut self) {
+        self.app.hub.ip_tracker.release(self.ip);
+    }
 }
 
 struct Room {
@@ -60,18 +271,70 @@ struct Invite {
     expires_at: u64,
 }
 
-#[derive(Default)]
-struct State_ {
-    online: HashMap<PlayerId, Online>,
-    rooms: HashMap<RoomId, Room>,
-    invites: HashMap<String, Invite>,
-}
-
-#[derive(Default)]
 pub struct Hub {
-    state: Mutex<State_>,
+    online: ShardedOnline,
+    ip_tracker: IpTracker,
+    rooms: RwLock<HashMap<RoomId, Room>>,
+    invites: Mutex<HashMap<String, Invite>>,
     next_conn: AtomicU64,
     next_relay: AtomicU64,
+    friend_requests: RateLimiter<PlayerId>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl Default for Hub {
+    fn default() -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            online: ShardedOnline::default(),
+            ip_tracker: IpTracker::default(),
+            rooms: RwLock::default(),
+            invites: Mutex::default(),
+            next_conn: AtomicU64::new(0),
+            next_relay: AtomicU64::new(0),
+            friend_requests: RateLimiter::new(MAX_REQUESTS_PER_HOUR, 3600, MAX_TRACKED_PLAYERS),
+            shutdown_tx,
+        }
+    }
+}
+
+/// Validates a canonical hyphenated lowercase UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+fn valid_uuid(s: &str) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    s.bytes().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+    })
+}
+
+/// Validates a 32-character lowercase hex room id.
+fn valid_room_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Strips control characters and caps length for user-supplied display strings.
+fn sanitize_text(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Validates and trims a server address (`host` or `host:port`), rejecting control/whitespace.
+fn sanitize_addr(addr: &str) -> Option<String> {
+    let trimmed = addr.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ADDR_LEN
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || is_private_address(trimmed)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 /// What a friend may see of a player.
@@ -83,7 +346,7 @@ pub fn visible(privacy: Privacy, activity: &Option<Activity>) -> (Status, Option
     }
 }
 
-/// A private server address is never passed on.
+/// Strips private addresses, control chars, and oversized strings from activity.
 fn sanitize(activity: Option<Activity>) -> Option<Activity> {
     match activity {
         Some(Activity::Multiplayer {
@@ -91,7 +354,8 @@ fn sanitize(activity: Option<Activity>) -> Option<Activity> {
             server_addr,
             joinable,
         }) => {
-            let server_addr = server_addr.filter(|a| !is_private_address(a));
+            let server_name = sanitize_text(&server_name, MAX_DISPLAY_LEN);
+            let server_addr = server_addr.and_then(|a| sanitize_addr(&a));
             let joinable = joinable && server_addr.is_some();
             Some(Activity::Multiplayer {
                 server_name,
@@ -103,6 +367,12 @@ fn sanitize(activity: Option<Activity>) -> Option<Activity> {
     }
 }
 
+fn encode(msg: &ServerMessage) -> Option<Utf8Bytes> {
+    let mut buf = Vec::with_capacity(256);
+    serde_json::to_writer(&mut buf, msg).ok()?;
+    String::from_utf8(buf).ok().map(Utf8Bytes::from)
+}
+
 fn error(code: ErrorCode, message: &str) -> ServerMessage {
     ServerMessage::Error {
         code,
@@ -111,35 +381,117 @@ fn error(code: ErrorCode, message: &str) -> ServerMessage {
 }
 
 impl Hub {
-    fn lock(&self) -> std::sync::MutexGuard<'_, State_> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn rooms_read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<RoomId, Room>> {
+        self.rooms.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn rooms_write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<RoomId, Room>> {
+        self.rooms.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn invites_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Invite>> {
+        self.invites.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get_online(&self, uuid: &str) -> Option<Arc<Online>> {
+        self.online.get(uuid)
     }
 
     fn send(&self, to: &str, msg: ServerMessage) {
-        if let Some(o) = self.lock().online.get(to) {
-            let _ = o.tx.send(msg);
+        if let Some(frame) = encode(&msg)
+            && let Some(o) = self.online.get(to)
+        {
+            o.try_send_frame(frame);
         }
+    }
+
+    /// Sends a pre-encoded zero-copy frame to one online player (ready for future DM chat).
+    pub fn send_frame(&self, to: &str, frame: Utf8Bytes) {
+        if let Some(o) = self.online.get(to) {
+            o.try_send_frame(frame);
+        }
+    }
+
+    /// Fans out a pre-encoded zero-copy frame to many recipients (ready for future room/party chat).
+    pub fn broadcast_frame(&self, recipients: &[PlayerId], frame: &Utf8Bytes) {
+        for uuid in recipients {
+            if let Some(o) = self.online.get(uuid) {
+                o.try_send_frame(frame.clone());
+            }
+        }
+    }
+
+    /// Serializes `msg` once and fans out the same zero-copy `Utf8Bytes` to
+    /// every online recipient across lock-striped shards.
+    pub fn broadcast_to(&self, recipients: &[PlayerId], msg: &ServerMessage) {
+        if recipients.is_empty() {
+            return;
+        }
+        let Some(frame) = encode(msg) else { return };
+        self.broadcast_frame(recipients, &frame);
     }
 
     pub fn is_online(&self, uuid: &str) -> bool {
-        self.lock().online.contains_key(uuid)
+        self.online.contains(uuid)
     }
 
-    fn presence_of(&self, uuid: &str) -> (Status, Option<Activity>) {
-        match self.lock().online.get(uuid) {
-            Some(o) => visible(o.privacy, &o.activity),
-            None => (Status::Offline, None),
+    pub fn online_count(&self) -> usize {
+        self.online.len()
+    }
+
+    /// Adds a friendship edge to CoW friend slices for whichever sides are online.
+    fn cache_add_friend(&self, a: &str, b: &str) {
+        for (owner, friend) in [(a, b), (b, a)] {
+            if let Some(o) = self.online.get(owner) {
+                let mut st = o.lock_state();
+                if !st.friends.iter().any(|u| u == friend) {
+                    let mut next = Vec::with_capacity(st.friends.len() + 1);
+                    next.extend(st.friends.iter().cloned());
+                    next.push(friend.to_owned());
+                    st.friends = next.into();
+                }
+            }
         }
+    }
+
+    /// Removes a friendship edge from CoW friend slices for whichever sides are online.
+    fn cache_remove_friend(&self, a: &str, b: &str) {
+        for (owner, friend) in [(a, b), (b, a)] {
+            if let Some(o) = self.online.get(owner) {
+                let mut st = o.lock_state();
+                if st.friends.iter().any(|u| u == friend) {
+                    let next: Vec<PlayerId> = st
+                        .friends
+                        .iter()
+                        .filter(|u| u.as_str() != friend)
+                        .cloned()
+                        .collect();
+                    st.friends = next.into();
+                }
+            }
+        }
+    }
+
+    /// Signals active WebSocket connections to close and clears in-memory state.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.online.clear();
+        self.rooms_write().clear();
     }
 }
 
-fn snapshot(app: &App, uuid: &str) -> rusqlite::Result<ServerMessage> {
-    let friends = app
-        .db
-        .friends(uuid)?
+fn build_snapshot(hub: &Hub, lists: SnapshotLists) -> ServerMessage {
+    let friends = lists
+        .friends
         .into_iter()
         .map(|p| {
-            let (status, activity) = app.hub.presence_of(&p.uuid);
+            let (status, activity) = match hub.online.get(&p.uuid) {
+                Some(o) => {
+                    let st = o.lock_state();
+                    visible(st.privacy, &st.activity)
+                }
+                None => (Status::Offline, None),
+            };
             Friend {
                 uuid: p.uuid,
                 username: p.username,
@@ -148,41 +500,47 @@ fn snapshot(app: &App, uuid: &str) -> rusqlite::Result<ServerMessage> {
             }
         })
         .collect();
-    Ok(ServerMessage::Snapshot {
+    ServerMessage::Snapshot {
         friends,
-        incoming: app.db.incoming(uuid)?,
-        outgoing: app.db.outgoing(uuid)?,
-        blocked: app.db.blocked(uuid)?,
-    })
+        incoming: lists.incoming,
+        outgoing: lists.outgoing,
+        blocked: lists.blocked,
+    }
 }
 
 fn send_snapshot(app: &App, uuid: &str) {
-    if !app.hub.is_online(uuid) {
+    let Some(target) = app.hub.get_online(uuid) else {
         return;
-    }
-    match snapshot(app, uuid) {
-        Ok(s) => app.hub.send(uuid, s),
+    };
+    match app.db.snapshot_lists(uuid) {
+        Ok(lists) => {
+            let msg = build_snapshot(&app.hub, lists);
+            if let Some(frame) = encode(&msg) {
+                target.try_send_frame(frame);
+            }
+        }
         Err(e) => tracing::error!("snapshot: {e}"),
     }
 }
 
-/// Tells online friends what they may now see of `uuid`.
-fn broadcast_presence(app: &App, uuid: &str) {
-    let (status, activity) = app.hub.presence_of(uuid);
-    let friends = match app.db.friends(uuid) {
-        Ok(f) => f,
-        Err(e) => return tracing::error!("friends: {e}"),
-    };
-    for f in friends {
-        app.hub.send(
-            &f.uuid,
-            ServerMessage::PresenceUpdate {
-                uuid: uuid.to_owned(),
-                status,
-                activity: activity.clone(),
-            },
-        );
+/// Broadcasts `uuid`'s current visible presence to `friends` using a single
+/// serialized frame and zero SQLite queries.
+fn broadcast_presence_to(
+    hub: &Hub,
+    uuid: &str,
+    friends: &[PlayerId],
+    status: Status,
+    activity: Option<Activity>,
+) {
+    if friends.is_empty() {
+        return;
     }
+    let msg = ServerMessage::PresenceUpdate {
+        uuid: uuid.to_owned(),
+        status,
+        activity,
+    };
+    hub.broadcast_to(friends, &msg);
 }
 
 fn ticket(
@@ -204,158 +562,263 @@ fn ticket(
 
 pub async fn ws(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<PeerAddr>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let ip = crate::auth::client_ip(&app, &headers, peer);
+    if !app.auth.check_ws_rate(ip, now()) {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many connections").into_response();
+    }
     let Some(uuid) = crate::auth::session_player(&app, &headers) else {
         return (StatusCode::UNAUTHORIZED, "sign in first").into_response();
     };
+    if !app
+        .hub
+        .ip_tracker
+        .try_acquire(ip, MAX_WS_PER_IP, MAX_WS_TOTAL)
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many active connections").into_response();
+    }
+    let lease = IpLease {
+        app: Arc::clone(&app),
+        ip,
+    };
     upgrade
+        .read_buffer_size(WS_BUFFER_SIZE)
+        .write_buffer_size(WS_BUFFER_SIZE)
+        .max_write_buffer_size(WS_MAX_WRITE_BUFFER)
         .max_message_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| connection(app, uuid, socket))
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| connection(app, uuid, lease, socket))
 }
 
-async fn connection(app: Arc<App>, uuid: PlayerId, socket: WebSocket) {
-    let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<ServerMessage>();
-    let conn = app.hub.next_conn.fetch_add(1, Ordering::Relaxed);
-    let privacy = app.db.privacy(&uuid).unwrap_or_default();
-    let old = app.hub.lock().online.insert(
-        uuid.clone(),
-        Online {
-            conn,
-            tx,
-            privacy,
-            activity: Some(Activity::Menus),
-            recent: Vec::new(),
-            invites_sent: Vec::new(),
-        },
-    );
-    if let Some(old) = old {
-        let _ = old
-            .tx
-            .send(error(ErrorCode::Unavailable, "signed in elsewhere"));
-    }
-    tracing::info!(%uuid, conn, "connected");
-    send_snapshot(&app, &uuid);
-    broadcast_presence(&app, &uuid);
-
-    let writer = tokio::spawn(async move {
-        let mut ping = tokio::time::interval(PING_EVERY);
-        ping.tick().await;
-        loop {
-            tokio::select! {
-                msg = rx.recv() => {
-                    let Some(msg) = msg else { break };
-                    let Ok(text) = serde_json::to_string(&msg) else { continue };
-                    if sink.send(Message::Text(text.into())).await.is_err() {
-                        break;
-                    }
-                }
-                _ = ping.tick() => {
-                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = sink.close().await;
-    });
-
-    loop {
-        let frame = match tokio::time::timeout(IDLE_LIMIT, stream.next()).await {
-            Ok(Some(Ok(f))) => f,
-            _ => break,
-        };
-        // A newer connection took over.
-        if app
-            .hub
-            .lock()
-            .online
-            .get(&uuid)
-            .is_none_or(|o| o.conn != conn)
-        {
-            break;
-        }
-        match frame {
-            Message::Text(text) => {
-                let msg = match serde_json::from_str::<ClientMessage>(&text) {
-                    Ok(m) => m,
-                    Err(_) => {
-                        app.hub
-                            .send(&uuid, error(ErrorCode::BadMessage, "not a message"));
-                        continue;
-                    }
-                };
-                if let Err(e) = handle(&app, &uuid, msg) {
-                    tracing::error!(%uuid, "handling a message: {e}");
-                    app.hub
-                        .send(&uuid, error(ErrorCode::Internal, "server error"));
-                }
-            }
-            Message::Close(_) => break,
-            _ => {}
-        }
+async fn connection(app: Arc<App>, uuid: PlayerId, _lease: IpLease, mut socket: WebSocket) {
+    let mut shutdown_rx = app.hub.shutdown_tx.subscribe();
+    if *shutdown_rx.borrow() {
+        return;
     }
 
-    let removed = {
-        let mut st = app.hub.lock();
-        if st.online.get(&uuid).is_some_and(|o| o.conn == conn) {
-            st.online.remove(&uuid);
-            st.rooms.retain(|_, r| r.host != uuid);
-            true
-        } else {
-            false
+    let connect = match app.db.connect_data(&uuid) {
+        Ok(data) => data,
+        Err(e) => {
+            tracing::error!(%uuid, "loading connect data: {e}");
+            return;
         }
     };
-    writer.abort();
-    if removed {
-        broadcast_presence(&app, &uuid);
+    let friend_uuids: Arc<[PlayerId]> = connect
+        .lists
+        .friends
+        .iter()
+        .map(|p| p.uuid.clone())
+        .collect::<Vec<_>>()
+        .into();
+    let initial_privacy = connect.privacy;
+    let initial_activity = Some(Activity::Menus);
+
+    let (tx, mut rx) = mpsc::channel::<Utf8Bytes>(OUTBOUND_CAPACITY);
+    let conn = app.hub.next_conn.fetch_add(1, Ordering::Relaxed);
+    let entry = Arc::new(Online {
+        conn,
+        tx,
+        username: connect.username,
+        state: Mutex::new(UserState {
+            privacy: initial_privacy,
+            activity: initial_activity.clone(),
+            friends: Arc::clone(&friend_uuids),
+            recent: VecDeque::new(),
+            invites_sent: VecDeque::new(),
+        }),
+        dropped_frames: AtomicU32::new(0),
+        kick: Notify::new(),
+    });
+    let old = app.hub.online.insert(uuid.clone(), Arc::clone(&entry));
+    if let Some(old) = old {
+        if let Some(frame) = encode(&error(ErrorCode::Unavailable, "signed in elsewhere")) {
+            old.try_send_frame(frame);
+        }
+        old.kick.notify_one();
     }
+    tracing::info!(%uuid, conn, "connected");
+
+    // Queue initial Snapshot directly from connect_data (no extra SQLite query).
+    let snap = build_snapshot(&app.hub, connect.lists);
+    if let Some(frame) = encode(&snap) {
+        entry.try_send_frame(frame);
+    }
+    let (status, activity) = visible(initial_privacy, &initial_activity);
+    broadcast_presence_to(&app.hub, &uuid, &friend_uuids, status, activity);
+
+    // Single-task event loop: eliminates `socket.split()` BiLock and halves Tokio tasks.
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.tick().await;
+    let mut last_rx = tokio::time::Instant::now();
+    let mut bad_frames = 0u32;
+
+    loop {
+        let idle_deadline = last_rx + IDLE_LIMIT;
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            _ = entry.kick.notified() => break,
+            msg = rx.recv() => {
+                let Some(frame) = msg else { break };
+                if socket.feed(Message::Text(frame)).await.is_err() {
+                    break;
+                }
+                let mut batched = 1usize;
+                while batched < WRITE_BATCH_MAX {
+                    match rx.try_recv() {
+                        Ok(next_frame) => {
+                            if socket.feed(Message::Text(next_frame)).await.is_err() {
+                                break;
+                            }
+                            batched += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if socket.flush().await.is_err() {
+                    break;
+                }
+            }
+            frame = socket.next() => {
+                let Some(Ok(frame)) = frame else { break };
+                last_rx = tokio::time::Instant::now();
+                // A newer connection took over.
+                if app.hub.online.get(&uuid).is_none_or(|o| o.conn != conn) {
+                    break;
+                }
+                match frame {
+                    Message::Text(text) => {
+                        let msg = match serde_json::from_str::<ClientMessage>(&text) {
+                            Ok(m) => m,
+                            Err(_) => {
+                                bad_frames += 1;
+                                if let Some(frame) =
+                                    encode(&error(ErrorCode::BadMessage, "not a message"))
+                                {
+                                    entry.try_send_frame(frame);
+                                }
+                                if bad_frames >= MAX_BAD_FRAMES {
+                                    tracing::warn!(%uuid, "closing connection after repeated malformed frames");
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        if let Err(e) = handle_with_entry(&app, &uuid, Some(&entry), msg) {
+                            tracing::error!(%uuid, "handling a message: {e}");
+                            if let Some(frame) =
+                                encode(&error(ErrorCode::Internal, "server error"))
+                            {
+                                entry.try_send_frame(frame);
+                            }
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            _ = ping.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep_until(idle_deadline) => break,
+        }
+    }
+
+    let removed_friends = app.hub.online.remove_if_conn(&uuid, conn).map(|old| {
+        app.hub.rooms_write().retain(|_, r| r.host != uuid);
+        Arc::clone(&old.lock_state().friends)
+    });
+    drop(entry);
+    if let Some(friends) = removed_friends {
+        broadcast_presence_to(&app.hub, &uuid, &friends, Status::Offline, None);
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(200), socket.close()).await;
     tracing::info!(%uuid, conn, "disconnected");
 }
 
 /// Handles one message from `me`; errors the player should see are sent here,
 /// the `Err` is a database failure.
 pub fn handle(app: &App, me: &str, msg: ClientMessage) -> rusqlite::Result<()> {
+    let me_online = app.hub.get_online(me);
+    handle_with_entry(app, me, me_online.as_deref(), msg)
+}
+
+fn handle_with_entry(
+    app: &App,
+    me: &str,
+    me_online: Option<&Online>,
+    msg: ClientMessage,
+) -> rusqlite::Result<()> {
     let t = now();
-    {
-        let mut st = app.hub.lock();
-        if let Some(o) = st.online.get_mut(me) {
-            o.recent.retain(|&s| s + 10 > t);
-            if o.recent.len() >= MESSAGES_PER_10S {
-                let _ = o.tx.send(error(ErrorCode::RateLimited, "slow down"));
-                return Ok(());
-            }
-            o.recent.push(t);
+    if let Some(o) = me_online {
+        let mut st = o.lock_state();
+        while st.recent.front().is_some_and(|&s| s + 10 <= t) {
+            st.recent.pop_front();
         }
+        if st.recent.len() >= MESSAGES_PER_10S {
+            drop(st);
+            if let Some(frame) = encode(&error(ErrorCode::RateLimited, "slow down")) {
+                o.try_send_frame(frame);
+            }
+            return Ok(());
+        }
+        st.recent.push_back(t);
     }
-    let reply = |m: ServerMessage| app.hub.send(me, m);
+    let reply = |m: ServerMessage| {
+        if let Some(o) = me_online {
+            if let Some(frame) = encode(&m) {
+                o.try_send_frame(frame);
+            }
+        } else {
+            app.hub.send(me, m);
+        }
+    };
     let fail = |code: ErrorCode, message: &str| -> rusqlite::Result<()> {
-        app.hub.send(me, error(code, message));
+        reply(error(code, message));
         Ok(())
     };
     match msg {
         ClientMessage::SetPresence { privacy, activity } => {
             let activity = sanitize(activity);
-            let changed = {
-                let mut st = app.hub.lock();
-                match st.online.get_mut(me) {
-                    Some(o) if o.privacy != privacy || o.activity != activity => {
-                        o.privacy = privacy;
-                        o.activity = activity;
-                        true
-                    }
-                    _ => false,
+            let update = me_online.and_then(|o| {
+                let mut st = o.lock_state();
+                let privacy_changed = st.privacy != privacy;
+                let activity_changed = st.activity != activity;
+                if !privacy_changed && !activity_changed {
+                    return None;
                 }
-            };
-            if changed {
-                app.db.set_privacy(me, privacy)?;
-                broadcast_presence(app, me);
+                st.privacy = privacy;
+                st.activity = activity;
+                let (vis_status, vis_activity) = visible(st.privacy, &st.activity);
+                // Arc::clone is an O(1) refcount bump — zero heap allocations.
+                Some((
+                    privacy_changed,
+                    Arc::clone(&st.friends),
+                    vis_status,
+                    vis_activity,
+                ))
+            });
+            if let Some((privacy_changed, friends, vis_status, vis_activity)) = update {
+                if privacy_changed {
+                    app.db.set_privacy(me, privacy)?;
+                }
+                broadcast_presence_to(&app.hub, me, &friends, vis_status, vis_activity);
             }
         }
         ClientMessage::SendFriendRequest { username } => {
-            let Some(other) = app.db.player_by_name(username.trim())? else {
+            let trimmed = username.trim();
+            if trimmed.is_empty() || trimmed.len() > 16 {
+                return fail(
+                    ErrorCode::UnknownPlayer,
+                    "no Eternal Client player has that name",
+                );
+            }
+            let Some(other) = app.db.player_by_name(trimmed)? else {
                 return fail(
                     ErrorCode::UnknownPlayer,
                     "no Eternal Client player has that name",
@@ -375,10 +838,8 @@ pub fn handle(app: &App, me: &str, msg: ClientMessage) -> rusqlite::Result<()> {
                     );
                 }
                 Relation::Outgoing => {
-                    return {
-                        send_snapshot(app, me);
-                        Ok(())
-                    };
+                    send_snapshot(app, me);
+                    return Ok(());
                 }
                 Relation::Incoming => return accept(app, me, &other.uuid),
                 Relation::None => {}
@@ -386,43 +847,60 @@ pub fn handle(app: &App, me: &str, msg: ClientMessage) -> rusqlite::Result<()> {
             if app.db.friend_count(me)? >= MAX_FRIENDS {
                 return fail(ErrorCode::TooManyFriends, "friend list full");
             }
-            if app.db.requests_sent_since(me, t.saturating_sub(3600))? >= MAX_REQUESTS_PER_HOUR {
+            if app.db.requests_sent_since(me, t.saturating_sub(3600))? >= MAX_REQUESTS_PER_HOUR
+                || !app.hub.friend_requests.check(me.to_owned(), t)
+            {
                 return fail(ErrorCode::RateLimited, "too many requests this hour");
             }
             app.db.add_request(me, &other.uuid, t)?;
             send_snapshot(app, me);
-            if let Some(p) = app.db.player(me)? {
+            let sender_name = match me_online {
+                Some(o) if !o.username.is_empty() => Some(o.username.clone()),
+                _ => app.db.player(me)?.map(|p| p.username),
+            };
+            if let Some(username) = sender_name {
                 app.hub.send(
                     &other.uuid,
                     ServerMessage::RequestReceived {
-                        from_uuid: p.uuid,
-                        username: p.username,
+                        from_uuid: me.to_owned(),
+                        username,
                     },
                 );
             }
             send_snapshot(app, &other.uuid);
         }
         ClientMessage::AcceptRequest { uuid } => {
+            if !valid_uuid(&uuid) {
+                return fail(ErrorCode::BadMessage, "invalid uuid");
+            }
             if app.db.relation(me, &uuid)? != Relation::Incoming {
-                return {
-                    send_snapshot(app, me);
-                    Ok(())
-                };
+                send_snapshot(app, me);
+                return Ok(());
             }
             accept(app, me, &uuid)?;
         }
         ClientMessage::DeclineRequest { uuid } => {
+            if !valid_uuid(&uuid) {
+                return fail(ErrorCode::BadMessage, "invalid uuid");
+            }
             app.db.remove_request(&uuid, me)?;
             send_snapshot(app, me);
             send_snapshot(app, &uuid);
         }
         ClientMessage::CancelRequest { uuid } => {
+            if !valid_uuid(&uuid) {
+                return fail(ErrorCode::BadMessage, "invalid uuid");
+            }
             app.db.remove_request(me, &uuid)?;
             send_snapshot(app, me);
             send_snapshot(app, &uuid);
         }
         ClientMessage::RemoveFriend { uuid } => {
+            if !valid_uuid(&uuid) {
+                return fail(ErrorCode::BadMessage, "invalid uuid");
+            }
             if app.db.remove_friendship(me, &uuid)? {
+                app.hub.cache_remove_friend(me, &uuid);
                 app.hub.send(
                     &uuid,
                     ServerMessage::FriendRemoved {
@@ -434,14 +912,14 @@ pub fn handle(app: &App, me: &str, msg: ClientMessage) -> rusqlite::Result<()> {
             send_snapshot(app, me);
         }
         ClientMessage::Block { uuid } => {
-            if uuid == me || app.db.player(&uuid)?.is_none() {
+            if !valid_uuid(&uuid) || uuid == me || app.db.player(&uuid)?.is_none() {
                 return fail(ErrorCode::UnknownPlayer, "unknown player");
             }
             let was_friend = app.db.relation(me, &uuid)? == Relation::Friends;
             app.db.block(me, &uuid)?;
+            app.hub.cache_remove_friend(me, &uuid);
             app.hub
-                .lock()
-                .invites
+                .invites_lock()
                 .retain(|_, i| !(i.from == uuid && i.to == me));
             if was_friend {
                 app.hub.send(
@@ -455,73 +933,112 @@ pub fn handle(app: &App, me: &str, msg: ClientMessage) -> rusqlite::Result<()> {
             send_snapshot(app, me);
         }
         ClientMessage::Unblock { uuid } => {
+            if !valid_uuid(&uuid) {
+                return fail(ErrorCode::BadMessage, "invalid uuid");
+            }
             app.db.unblock(me, &uuid)?;
             send_snapshot(app, me);
         }
         ClientMessage::SendInvite { to_uuid, target } => {
-            if app.db.relation(me, &to_uuid)? != Relation::Friends {
+            if !valid_uuid(&to_uuid) {
+                return fail(ErrorCode::BadMessage, "invalid uuid");
+            }
+            let is_friend = match me_online {
+                Some(o) => o.lock_state().friends.iter().any(|u| u == &to_uuid),
+                None => app.db.relation(me, &to_uuid)? == Relation::Friends,
+            };
+            if !is_friend {
                 return fail(ErrorCode::NotFriends, "only friends can be invited");
             }
-            match &target {
-                InviteTarget::Server { addr, .. } if is_private_address(addr) => {
-                    return fail(
-                        ErrorCode::PrivateAddress,
-                        "that address only works on your network",
-                    );
+            let target = match target {
+                InviteTarget::Server { addr, name } => {
+                    if is_private_address(&addr) {
+                        return fail(
+                            ErrorCode::PrivateAddress,
+                            "that address only works on your network",
+                        );
+                    }
+                    let Some(addr) = sanitize_addr(&addr) else {
+                        return fail(ErrorCode::BadMessage, "invalid server address");
+                    };
+                    InviteTarget::Server {
+                        addr,
+                        name: sanitize_text(&name, MAX_DISPLAY_LEN),
+                    }
                 }
-                InviteTarget::Server { .. } => {}
-                InviteTarget::RelayRoom { room_id, .. } => {
-                    let mut st = app.hub.lock();
-                    match st.rooms.get_mut(room_id) {
+                InviteTarget::RelayRoom {
+                    room_id,
+                    world_name,
+                } => {
+                    if !valid_room_id(&room_id) {
+                        return fail(ErrorCode::Unavailable, "that world isn't shared");
+                    }
+                    let mut rooms = app.hub.rooms_write();
+                    match rooms.get_mut(&room_id) {
                         Some(r) if r.host == me => {
                             r.invited.insert(to_uuid.clone());
                         }
                         _ => {
-                            drop(st);
+                            drop(rooms);
                             return fail(ErrorCode::Unavailable, "that world isn't shared");
                         }
                     }
+                    InviteTarget::RelayRoom {
+                        room_id,
+                        world_name: sanitize_text(&world_name, MAX_DISPLAY_LEN),
+                    }
                 }
-            }
-            if !app.hub.is_online(&to_uuid) {
+            };
+            let Some(recipient) = app.hub.get_online(&to_uuid) else {
                 return fail(ErrorCode::Unavailable, "they're offline");
-            }
+            };
+            let Some(o) = me_online else {
+                return Ok(());
+            };
             {
-                let mut st = app.hub.lock();
-                let Some(o) = st.online.get_mut(me) else {
-                    return Ok(());
-                };
-                o.invites_sent.retain(|&s| s + 60 > t);
-                if o.invites_sent.len() >= INVITES_PER_MINUTE {
+                let mut st = o.lock_state();
+                while st.invites_sent.front().is_some_and(|&s| s + 60 <= t) {
+                    st.invites_sent.pop_front();
+                }
+                if st.invites_sent.len() >= INVITES_PER_MINUTE {
                     drop(st);
                     return fail(ErrorCode::RateLimited, "too many invites");
                 }
-                o.invites_sent.push(t);
-                st.invites.retain(|_, i| i.expires_at > t);
+                st.invites_sent.push_back(t);
             }
-            let Some(p) = app.db.player(me)? else {
-                return Ok(());
+            let from_name = if !o.username.is_empty() {
+                o.username.clone()
+            } else {
+                match app.db.player(me)? {
+                    Some(p) => p.username,
+                    None => return Ok(()),
+                }
             };
             let invite_id = random_hex(16);
             let expires_at = t + INVITE_TTL_SECS;
-            app.hub.lock().invites.insert(
-                invite_id.clone(),
-                Invite {
-                    from: me.to_owned(),
-                    to: to_uuid.clone(),
-                    expires_at,
-                },
-            );
-            app.hub.send(
-                &to_uuid,
-                ServerMessage::InviteReceived {
-                    invite_id,
-                    from_uuid: p.uuid,
-                    from_name: p.username,
-                    target,
-                    expires_at,
-                },
-            );
+            {
+                let mut invites = app.hub.invites_lock();
+                if invites.len() > 1024 {
+                    invites.retain(|_, i| i.expires_at > t);
+                }
+                invites.insert(
+                    invite_id.clone(),
+                    Invite {
+                        from: me.to_owned(),
+                        to: to_uuid,
+                        expires_at,
+                    },
+                );
+            }
+            if let Some(frame) = encode(&ServerMessage::InviteReceived {
+                invite_id,
+                from_uuid: me.to_owned(),
+                from_name,
+                target,
+                expires_at,
+            }) {
+                recipient.try_send_frame(frame);
+            }
         }
         ClientMessage::CreateRelayRoom {
             world_name: _,
@@ -536,10 +1053,10 @@ pub fn handle(app: &App, me: &str, msg: ClientMessage) -> rusqlite::Result<()> {
             let relay_addr = relays[i].clone();
             let room_id = random_hex(16);
             {
-                let mut st = app.hub.lock();
+                let mut rooms = app.hub.rooms_write();
                 // One shared world per host.
-                st.rooms.retain(|_, r| r.host != me);
-                st.rooms.insert(
+                rooms.retain(|_, r| r.host != me);
+                rooms.insert(
                     room_id.clone(),
                     Room {
                         host: me.to_owned(),
@@ -558,15 +1075,21 @@ pub fn handle(app: &App, me: &str, msg: ClientMessage) -> rusqlite::Result<()> {
             });
         }
         ClientMessage::CloseRelayRoom { room_id } => {
-            let mut st = app.hub.lock();
-            if st.rooms.get(&room_id).is_some_and(|r| r.host == me) {
-                st.rooms.remove(&room_id);
+            if !valid_room_id(&room_id) {
+                return Ok(());
+            }
+            let mut rooms = app.hub.rooms_write();
+            if rooms.get(&room_id).is_some_and(|r| r.host == me) {
+                rooms.remove(&room_id);
             }
         }
         ClientMessage::RequestRelayJoin { room_id } => {
+            if !valid_room_id(&room_id) {
+                return fail(ErrorCode::Unavailable, "that world isn't shared any more");
+            }
             let room = {
-                let st = app.hub.lock();
-                st.rooms.get(&room_id).map(|r| {
+                let rooms = app.hub.rooms_read();
+                rooms.get(&room_id).map(|r| {
                     (
                         r.host.clone(),
                         r.access,
@@ -607,6 +1130,7 @@ fn accept(app: &App, me: &str, other: &str) -> rusqlite::Result<()> {
         return Ok(());
     }
     app.db.add_friendship(me, other, now())?;
+    app.hub.cache_add_friend(me, other);
     send_snapshot(app, me);
     send_snapshot(app, other);
     Ok(())
@@ -645,5 +1169,25 @@ mod tests {
             joinable: true,
         });
         assert_eq!(sanitize(b.clone()), b);
+    }
+
+    #[test]
+    fn sanitize_strips_control_chars_and_bounds_lengths() {
+        let long = format!(" \x00Bad\r\nName{} ", "a".repeat(200));
+        let cleaned = sanitize_text(&long, MAX_DISPLAY_LEN);
+        assert!(cleaned.len() <= MAX_DISPLAY_LEN);
+        assert!(!cleaned.chars().any(|c| c.is_control()));
+        assert!(cleaned.starts_with("BadName"));
+        assert!(sanitize_addr("bad host\r\n").is_none());
+        assert!(sanitize_addr("play.eterneon.net:25565").is_some());
+    }
+
+    #[test]
+    fn uuid_and_room_id_validation() {
+        assert!(valid_uuid("11111111-1111-1111-1111-111111111111"));
+        assert!(!valid_uuid("not-a-uuid"));
+        assert!(!valid_uuid("11111111-1111-1111-1111-11111111111G"));
+        assert!(valid_room_id("0123456789abcdef0123456789abcdef"));
+        assert!(!valid_room_id("short"));
     }
 }

@@ -48,6 +48,10 @@ struct World {
 }
 
 async fn start() -> World {
+    start_with_proxy(false).await
+}
+
+async fn start_with_proxy(trust_proxy: bool) -> World {
     let joins: Joins = Arc::default();
     let mojang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mojang_addr = mojang.local_addr().unwrap();
@@ -63,7 +67,7 @@ async fn start() -> World {
             session_server: format!("http://{mojang_addr}"),
             signing_key: key.clone(),
             relays: vec!["relay.test:25600".into()],
-            trust_proxy: false,
+            trust_proxy,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -465,4 +469,385 @@ async fn invites_and_shared_worlds() {
     .await;
     b.send(ClientMessage::RequestRelayJoin { room_id }).await;
     assert_eq!(b.error().await, ErrorCode::Unavailable);
+}
+
+#[tokio::test]
+async fn health_endpoint_verifies_sqlite_and_returns_ok_json() {
+    let w = start().await;
+    let resp = w
+        .http
+        .get(format!("{}/health", w.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body, serde_json::json!({ "ok": true }));
+}
+
+#[tokio::test]
+async fn auth_challenge_and_verify_are_rate_limited_per_forwarded_ip() {
+    let w = start_with_proxy(true).await;
+
+    for _ in 0..eternal_friends::auth::CHALLENGES_PER_MINUTE {
+        let resp = w
+            .http
+            .post(format!("{}/v1/auth/challenge", w.base))
+            .header("x-forwarded-for", "203.0.113.10")
+            .json(&ChallengeRequest {
+                uuid: hyphen(ALICE.0),
+                username: ALICE.1.into(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    let blocked = w
+        .http
+        .post(format!("{}/v1/auth/challenge", w.base))
+        .header("x-forwarded-for", "203.0.113.10")
+        .json(&ChallengeRequest {
+            uuid: hyphen(ALICE.0),
+            username: ALICE.1.into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 429);
+
+    let other_ip = w
+        .http
+        .post(format!("{}/v1/auth/challenge", w.base))
+        .header("x-forwarded-for", "203.0.113.11")
+        .json(&ChallengeRequest {
+            uuid: hyphen(ALICE.0),
+            username: ALICE.1.into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_ip.status(), 200);
+
+    for _ in 0..eternal_friends::auth::VERIFIES_PER_MINUTE {
+        let resp = w
+            .http
+            .post(format!("{}/v1/auth/verify", w.base))
+            .header("x-forwarded-for", "203.0.113.20")
+            .json(&VerifyRequest {
+                username: "Alice".into(),
+                server_id: "nonexistent".into(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+    let blocked_verify = w
+        .http
+        .post(format!("{}/v1/auth/verify", w.base))
+        .header("x-forwarded-for", "203.0.113.20")
+        .json(&VerifyRequest {
+            username: "Alice".into(),
+            server_id: "nonexistent".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_verify.status(), 429);
+
+    let other_verify = w
+        .http
+        .post(format!("{}/v1/auth/verify", w.base))
+        .header("x-forwarded-for", "203.0.113.21")
+        .json(&VerifyRequest {
+            username: "Alice".into(),
+            server_id: "nonexistent".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_verify.status(), 401);
+}
+
+#[tokio::test]
+async fn outgoing_friend_requests_are_rate_limited_per_uuid_even_after_cancel() {
+    let w = start().await;
+    let mut a = w.connect(ALICE).await;
+    let mut b = w.connect(BOB).await;
+
+    for _ in 0..eternal_friends_proto::MAX_REQUESTS_PER_HOUR {
+        a.send(ClientMessage::SendFriendRequest {
+            username: "Bob".into(),
+        })
+        .await;
+        assert_eq!(a.snapshot().await.2, vec!["Bob"]);
+        let _ = b.snapshot().await;
+
+        a.send(ClientMessage::CancelRequest {
+            uuid: hyphen(BOB.0),
+        })
+        .await;
+        assert!(a.snapshot().await.2.is_empty());
+        let _ = b.snapshot().await;
+    }
+
+    a.send(ClientMessage::SendFriendRequest {
+        username: "Bob".into(),
+    })
+    .await;
+    assert_eq!(a.error().await, ErrorCode::RateLimited);
+}
+
+#[tokio::test]
+async fn graceful_shutdown_closes_listener_and_checkpoints_wal() {
+    let dir = std::env::temp_dir().join(format!(
+        "eternal-friends-shutdown-test-{}",
+        eternal_friends::random_hex(8)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("friends.db");
+
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let db = Db::open(&db_path).unwrap();
+    db.upsert_player(&hyphen(ALICE.0), ALICE.1).unwrap();
+    let app = App::new(
+        db,
+        Config {
+            session_server: "http://127.0.0.1:1".into(),
+            signing_key: key,
+            relays: Vec::new(),
+            trust_proxy: false,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(eternal_friends::serve_with_shutdown(listener, app, async {
+        let _ = rx.await;
+    }));
+
+    let resp = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+
+    tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server shuts down promptly")
+        .unwrap()
+        .unwrap();
+
+    // After TRUNCATE checkpoint, WAL file (if present) should be 0 bytes.
+    let wal_path = dir.join("friends.db-wal");
+    if wal_path.exists() {
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn security_headers_and_body_size_limit_are_enforced() {
+    let w = start().await;
+    let resp = w
+        .http
+        .get(format!("{}/health", w.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        resp.headers().get("referrer-policy").unwrap(),
+        "no-referrer"
+    );
+    assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+
+    // Oversized JSON body (> 4 KiB) must be rejected before deserialization.
+    let huge = format!("{{\"uuid\":\"{}\",\"username\":\"{}\"}}", hyphen(ALICE.0), "A".repeat(8192));
+    let too_big = w
+        .http
+        .post(format!("{}/v1/auth/challenge", w.base))
+        .header("content-type", "application/json")
+        .body(huge)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), 413);
+}
+
+#[tokio::test]
+async fn malformed_uuid_and_control_chars_are_rejected_or_sanitized() {
+    let w = start().await;
+    let (mut a, mut b) = befriend(&w).await;
+
+    a.send(ClientMessage::AcceptRequest {
+        uuid: "not-a-valid-uuid".into(),
+    })
+    .await;
+    assert_eq!(a.error().await, ErrorCode::BadMessage);
+
+    let dirty_name = format!(" \x00Evil\r\nServer{}", "X".repeat(120));
+    a.send(ClientMessage::SetPresence {
+        privacy: Privacy::All,
+        activity: Some(Activity::Multiplayer {
+            server_name: dirty_name,
+            server_addr: Some("play.eterneon.net".into()),
+            joinable: true,
+        }),
+    })
+    .await;
+    let seen = b
+        .until(|m| match m {
+            ServerMessage::PresenceUpdate {
+                activity: Some(Activity::Multiplayer { server_name, .. }),
+                ..
+            } => Some(server_name),
+            _ => None,
+        })
+        .await;
+    assert!(seen.len() <= 64);
+    assert!(!seen.chars().any(|c| c.is_control()));
+    assert!(seen.starts_with("EvilServer"));
+}
+
+#[tokio::test]
+async fn websocket_per_ip_connection_cap_blocks_excess_connections() {
+    let db = Db::in_memory().unwrap();
+    let t = eternal_friends::now();
+    let mut tokens = Vec::new();
+    for i in 0..=(eternal_friends::hub::MAX_WS_PER_IP + 1) {
+        let uuid = format!("00000000-0000-4000-8000-{i:012x}");
+        db.upsert_player(&uuid, &format!("NatUser{i}")).unwrap();
+        let tok = format!("nat-tok-{i}");
+        db.add_session(&eternal_friends::auth::hash_token(&tok), &uuid, t + 3600)
+            .unwrap();
+        tokens.push(tok);
+    }
+    let app = App::new(
+        db,
+        Config {
+            session_server: "http://127.0.0.1:1".into(),
+            signing_key: SigningKey::from_bytes(&[9; 32]),
+            relays: Vec::new(),
+            trust_proxy: true,
+        },
+    );
+    let listener = eternal_friends::bind_tcp("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_ws = format!("ws://{addr}");
+    tokio::spawn(async move { eternal_friends::serve(listener, app).await.unwrap() });
+
+    let mut held = Vec::new();
+    for tok in &tokens[..eternal_friends::hub::MAX_WS_PER_IP] {
+        let mut req = format!("{base_ws}/v1/ws").into_client_request().unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {tok}").parse().unwrap());
+        req.headers_mut()
+            .insert("x-forwarded-for", "198.51.100.77".parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        held.push(ws);
+    }
+
+    // One more distinct user from the same IP must be rejected with 429.
+    let mut blocked_req = format!("{base_ws}/v1/ws").into_client_request().unwrap();
+    blocked_req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", tokens[eternal_friends::hub::MAX_WS_PER_IP])
+            .parse()
+            .unwrap(),
+    );
+    blocked_req
+        .headers_mut()
+        .insert("x-forwarded-for", "198.51.100.77".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(blocked_req).await.is_err());
+
+    // A different client IP is still allowed.
+    let mut other_req = format!("{base_ws}/v1/ws").into_client_request().unwrap();
+    other_req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", tokens[eternal_friends::hub::MAX_WS_PER_IP + 1])
+            .parse()
+            .unwrap(),
+    );
+    other_req
+        .headers_mut()
+        .insert("x-forwarded-for", "198.51.100.78".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(other_req).await.is_ok());
+
+    drop(held);
+}
+
+#[tokio::test]
+async fn repeated_malformed_ws_frames_disconnect_the_client() {
+    let w = start().await;
+    let mut a = w.connect(ALICE).await;
+    for _ in 0..10 {
+        let _ = a.ws.send(Message::Text("not valid json {{{".into())).await;
+    }
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = a.ws.next().await {
+            match item {
+                Ok(Message::Close(_)) | Err(_) => return true,
+                _ => {}
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    assert!(closed, "server must close connection after 10 bad frames");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_domain_socket_serves_health_and_cleans_up_on_shutdown() {
+    let dir = std::env::temp_dir().join(format!(
+        "eternal-friends-uds-test-{}",
+        eternal_friends::random_hex(6)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("friends.sock");
+
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let app = App::new(
+        Db::in_memory().unwrap(),
+        Config {
+            session_server: "http://127.0.0.1:1".into(),
+            signing_key: key,
+            relays: Vec::new(),
+            trust_proxy: true,
+        },
+    );
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(eternal_friends::serve_unix_with_shutdown(
+        listener,
+        app,
+        async {
+            let _ = rx.await;
+        },
+    ));
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(resp.contains(r#"{"ok":true}"#), "{resp}");
+
+    tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

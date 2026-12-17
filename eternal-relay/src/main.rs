@@ -5,6 +5,9 @@ use clap::Parser;
 use ed25519_dalek::VerifyingKey;
 use eternal_relay::{Config, Relay};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
@@ -20,6 +23,35 @@ struct Args {
     /// Rooms at once.
     #[arg(long, env = "ETERNAL_RELAY_MAX_ROOMS", default_value_t = 1000)]
     max_rooms: usize,
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::error!("failed to install Ctrl+C handler: {e}");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                tracing::error!("failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 #[tokio::main]
@@ -38,7 +70,9 @@ async fn main() -> std::io::Result<()> {
     let mut config = Config::new(key);
     config.room_bytes_per_sec = args.room_kib * 1024;
     config.max_rooms = args.max_rooms;
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = eternal_relay::bind_tcp(&args.listen)?;
     tracing::info!("listening on {}", args.listen);
-    Relay::new(config).serve(listener).await
+    Relay::new(config)
+        .serve_with_shutdown(listener, shutdown_signal())
+        .await
 }

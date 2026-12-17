@@ -13,23 +13,47 @@ The servers behind Eternal Client's friends list and world sharing.
   without touching the friends server's data.
 
 The wire types are the `eternal-friends-proto` crate in the Eternal Client
-repository (a path dependency in `Cargo.toml`; pin it by git revision for a
-deploy). The full design is the client's `docs/eternal/FRIENDS_PLAN.md`.
+repository. Locally, `Cargo.toml` uses a path dependency; for a VPS deploy once
+Eternal Client is pushed to Forgejo, replace that line with a pinned git `rev`:
+
+```toml
+eternal-friends-proto = { git = "https://repository.eterneon.net/eterneon/Eternal-Client.git", rev = "<commit>", features = ["sign"] }
+# Or over SSH:
+# eternal-friends-proto = { git = "ssh://git@repository.eterneon.net:2222/eterneon/Eternal-Client.git", rev = "<commit>", features = ["sign"] }
+```
+
+The full design is the client's `docs/eternal/FRIENDS_PLAN.md`.
 
 ## Running
 
-```bash
-cargo run --release -p eternal-friends -- --listen 127.0.0.1:8080 --relay relay-us-1.example.net:25600 --trust-proxy
-```
-
-On first start it writes `relay-signing.key` (keep it private and backed up)
-and logs the public key. Give that to each relay:
+Print (or generate) the 64-char hex Ed25519 public key for relays:
 
 ```bash
-cargo run --release -p eternal-relay -- --listen 0.0.0.0:25600 --ticket-key <public key hex>
+PUB_KEY=$(cargo run --release -p eternal-friends -- --key relay-signing.key --print-public-key)
 ```
 
-Every option also reads an environment variable (`--help` lists them).
+Start `eternal-friends` and `eternal-relay`:
+
+```bash
+cargo run --release -p eternal-friends -- --listen 127.0.0.1:8080 --relay relay-us-1.eterneon.net:25600 --trust-proxy
+cargo run --release -p eternal-relay -- --listen 0.0.0.0:25600 --ticket-key "$PUB_KEY"
+```
+
+Check health:
+
+```bash
+curl -fsS http://127.0.0.1:8080/health
+# {"ok":true}
+```
+
+Every option also reads an environment variable (`--help` lists them). Both
+binaries handle `SIGINT` and `SIGTERM` cleanly (`eternal-friends` checkpoints
+the SQLite WAL with `PRAGMA wal_checkpoint(TRUNCATE)` on exit).
+
+## Deployment
+
+Production `systemd` units, Caddy config, daily SQLite backup timer, and an
+idempotent VPS installer live under `deploy/`. See `deploy/VPS_DEPLOY.md`.
 
 ## Testing
 

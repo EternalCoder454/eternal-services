@@ -1,0 +1,23 @@
+[Unit]
+Description=Daily SQLite online backup for eternal-friends
+After=eternal-friends.service
+
+[Service]
+Type=oneshot
+User=eternal
+Group=eternal
+UMask=0077
+ExecStart=/bin/sh -eu -c 'STAMP=$$(date +%%F); OUT="/var/backups/eternal-friends/eternal-friends-$${STAMP}.db"; TMP="$${OUT}.tmp"; sqlite3 /var/lib/eternal-friends/eternal-friends.db ".timeout 5000" ".backup $${TMP}"; chmod 0600 "$${TMP}"; mv -f "$${TMP}" "$${OUT}"; find /var/backups/eternal-friends -maxdepth 1 -type f -name "eternal-friends-*.db" -mtime +14 -delete'
+
+# Hardening (SQLite WAL readers may create/update -shm alongside the db)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/eternal-friends /var/backups/eternal-friends
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=

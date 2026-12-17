@@ -3,9 +3,11 @@ resolver = "3"
 members = ["eternal-friends", "eternal-relay"]
 
 [workspace.dependencies]
-# The wire types live in the client's repository. For a deploy, pin them by
-# git revision instead:
-# eternal-friends-proto = { git = "ssh://git@repository.eterneon.net:2222/eterneon/Eternal-Client.git", rev = "<commit>", features = ["sign"] }
+# The wire types live in the client's repository. Keep the local path dependency
+# for local development; for a VPS deploy once Eternal Client is pushed, switch
+# to a pinned Forgejo git revision:
+# eternal-friends-proto = { git = "https://repository.eterneon.net/eterneon/Eternal-Client.git", rev = "<commit>", features = ["sign"] }
+# (or over SSH: git = "ssh://git@repository.eterneon.net:2222/eterneon/Eternal-Client.git")
 eternal-friends-proto = { path = "../Eternal Client/eternal-friends-proto", features = ["sign"] }
 ed25519-dalek = "2"
 serde = { version = "1", features = ["derive"] }
@@ -15,3 +17,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.3"
+bytes = "1"
+mimalloc = { version = "0.1", default-features = false }
+socket2 = { version = "0.6", features = ["all"] }
+zeroize = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

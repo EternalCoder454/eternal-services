@@ -1,0 +1,44 @@
+[Unit]
+Description=Eternal Relay server (shared singleplayer world relay)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=eternal
+Group=eternal
+EnvironmentFile=/etc/eternal-services/relay.env
+ExecStart=/usr/local/bin/eternal-relay
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+LimitNOFILE=262144
+
+# Defense-in-depth sandboxing (seccomp + namespace + filesystem lockdown)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

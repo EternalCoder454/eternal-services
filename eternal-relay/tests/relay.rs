@@ -184,3 +184,75 @@ async fn tickets_are_checked() {
         Status::RoomFull
     );
 }
+
+#[tokio::test]
+async fn graceful_shutdown_closes_listener_and_active_rooms() {
+    let key = SigningKey::from_bytes(&KEY);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let relay = Relay::new(Config::new(key.verifying_key()));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(relay.clone().serve_with_shutdown(listener, async {
+        let _ = rx.await;
+    }));
+
+    let (_host, s) = hello(
+        &addr,
+        &ticket("shutdown-room", "h", RelayRole::Host { max_guests: 1 }, &key),
+    )
+    .await;
+    assert_eq!(s, Status::Ok);
+    let (mut guest, s) = hello(
+        &addr,
+        &ticket("shutdown-room", "g", RelayRole::Guest, &key),
+    )
+    .await;
+    assert_eq!(s, Status::Ok);
+
+    tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("relay shuts down promptly")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(relay.room_count(), 0);
+    let mut buf = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(5), guest.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn per_ip_connection_cap_drops_excess_sockets() {
+    let key = SigningKey::from_bytes(&KEY);
+    let mut cfg = Config::new(key.verifying_key());
+    cfg.max_conns_per_ip = 2;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let relay = Relay::new(cfg);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(relay.serve_with_shutdown(listener, async {
+        let _ = rx.await;
+    }));
+
+    // Hold 2 connections open (e.g. slowloris before hello).
+    let _s1 = TcpStream::connect(&addr).await.unwrap();
+    let _s2 = TcpStream::connect(&addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 3rd connection from the same IP is immediately closed by the accept loop.
+    let mut s3 = TcpStream::connect(&addr).await.unwrap();
+    let mut buf = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(2), s3.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0);
+
+    drop((_s1, _s2));
+    let _ = tx.send(());
+    let _ = server.await;
+}

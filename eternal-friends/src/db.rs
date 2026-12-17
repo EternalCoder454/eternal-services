@@ -1,17 +1,27 @@
 //! What must survive a restart: players, friendships, requests, blocks and
 //! sessions, in SQLite. Presence, invites and rooms live in memory (`hub`).
 //!
-//! Queries are short and few per message, so one connection behind a mutex is
-//! enough; WAL mode keeps writes from blocking reads.
+//! Concurrency design:
+//! - One dedicated write connection (`writer`) using WAL + `synchronous=NORMAL`
+//!   + `BEGIN IMMEDIATE` transactions to prevent `SQLITE_BUSY` upgrade deadlocks.
+//! - For file-backed databases, a 4-connection read-only WAL pool (`readers`)
+//!   allows truly parallel reads across all CPU cores without contending with
+//!   each other or with writes (`mmap_size = 128 MiB`, `prepare_cached`).
+//! - In-memory test databases share the single connection transparently.
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use eternal_friends_proto::{Player, PlayerId, Privacy};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+
+const READER_POOL_SIZE: usize = 4;
 
 pub struct Db {
-    conn: Mutex<Connection>,
+    writer: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    next_reader: AtomicUsize,
 }
 
 /// How two players relate, seen from the first.
@@ -51,6 +61,7 @@ CREATE TABLE IF NOT EXISTS requests (
     PRIMARY KEY (sender, receiver)
 );
 CREATE INDEX IF NOT EXISTS requests_receiver ON requests (receiver);
+CREATE INDEX IF NOT EXISTS requests_sender_created ON requests (sender, created_at);
 CREATE TABLE IF NOT EXISTS blocks (
     blocker TEXT NOT NULL,
     blocked TEXT NOT NULL,
@@ -61,101 +72,169 @@ CREATE TABLE IF NOT EXISTS sessions (
     uuid TEXT NOT NULL,
     expires_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires_at);
 ";
+
+/// All persisted lists needed to build a `Snapshot`, loaded under one lock.
+pub struct SnapshotLists {
+    pub friends: Vec<Player>,
+    pub incoming: Vec<Player>,
+    pub outgoing: Vec<Player>,
+    pub blocked: Vec<Player>,
+}
+
+/// Everything needed when a player opens a WebSocket, loaded under one lock.
+pub struct ConnectData {
+    pub username: String,
+    pub privacy: Privacy,
+    pub lists: SnapshotLists,
+}
 
 fn pair<'a>(x: &'a str, y: &'a str) -> (&'a str, &'a str) {
     if x <= y { (x, y) } else { (y, x) }
 }
 
+fn configure_writer(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "cache_size", -16000)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "mmap_size", 134_217_728)?;
+    conn.execute_batch(SCHEMA)?;
+    Ok(())
+}
+
+fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "cache_size", -8000)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "mmap_size", 134_217_728)?;
+    Ok(conn)
+}
+
 impl Db {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        Self::init(Connection::open(path)?)
-    }
-
-    pub fn in_memory() -> rusqlite::Result<Self> {
-        Self::init(Connection::open_in_memory()?)
-    }
-
-    fn init(conn: Connection) -> rusqlite::Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(SCHEMA)?;
+        let writer = Connection::open(path)?;
+        configure_writer(&writer)?;
+        let mut readers = Vec::with_capacity(READER_POOL_SIZE);
+        for _ in 0..READER_POOL_SIZE {
+            readers.push(Mutex::new(open_reader(path)?));
+        }
         Ok(Self {
-            conn: Mutex::new(conn),
+            writer: Mutex::new(writer),
+            readers,
+            next_reader: AtomicUsize::new(0),
         })
     }
 
-    fn c(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn in_memory() -> rusqlite::Result<Self> {
+        let writer = Connection::open_in_memory()?;
+        configure_writer(&writer)?;
+        Ok(Self {
+            writer: Mutex::new(writer),
+            readers: Vec::new(),
+            next_reader: AtomicUsize::new(0),
+        })
+    }
+
+    fn write(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn read(&self) -> std::sync::MutexGuard<'_, Connection> {
+        if self.readers.is_empty() {
+            return self.write();
+        }
+        let i = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        self.readers[i].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Verifies SQLite connectivity with a trivial query.
+    pub fn ping(&self) -> rusqlite::Result<()> {
+        self.read().query_row("SELECT 1", [], |_| Ok(()))
+    }
+
+    /// Runs a non-blocking passive WAL checkpoint during periodic maintenance.
+    pub fn checkpoint_passive(&self) -> rusqlite::Result<(i64, i64, i64)> {
+        self.write()
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+    }
+
+    /// Runs a truncating WAL checkpoint for clean shutdown.
+    /// Returns `(busy, log_frames, checkpointed_frames)`.
+    pub fn checkpoint(&self) -> rusqlite::Result<(i64, i64, i64)> {
+        self.write()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
     }
 
     /// Records a signed-in player; a name change on Mojang's side updates it.
     pub fn upsert_player(&self, uuid: &str, username: &str) -> rusqlite::Result<()> {
-        self.c().execute(
+        let c = self.write();
+        let mut st = c.prepare_cached(
             "INSERT INTO players (uuid, username) VALUES (?1, ?2)
              ON CONFLICT (uuid) DO UPDATE SET username = excluded.username",
-            params![uuid, username],
         )?;
+        st.execute(params![uuid, username])?;
         Ok(())
     }
 
     pub fn player(&self, uuid: &str) -> rusqlite::Result<Option<Player>> {
-        self.c()
-            .query_row(
-                "SELECT uuid, username FROM players WHERE uuid = ?1",
-                params![uuid],
-                |r| {
-                    Ok(Player {
-                        uuid: r.get(0)?,
-                        username: r.get(1)?,
-                    })
-                },
-            )
-            .optional()
+        let c = self.read();
+        let mut st = c.prepare_cached("SELECT uuid, username FROM players WHERE uuid = ?1")?;
+        st.query_row(params![uuid], |r| {
+            Ok(Player {
+                uuid: r.get(0)?,
+                username: r.get(1)?,
+            })
+        })
+        .optional()
     }
 
     /// Only players who have signed in once can be found.
     pub fn player_by_name(&self, username: &str) -> rusqlite::Result<Option<Player>> {
-        self.c()
-            .query_row(
-                "SELECT uuid, username FROM players WHERE username = ?1 COLLATE NOCASE",
-                params![username],
-                |r| {
-                    Ok(Player {
-                        uuid: r.get(0)?,
-                        username: r.get(1)?,
-                    })
-                },
-            )
-            .optional()
+        let c = self.read();
+        let mut st = c.prepare_cached(
+            "SELECT uuid, username FROM players WHERE username = ?1 COLLATE NOCASE",
+        )?;
+        st.query_row(params![username], |r| {
+            Ok(Player {
+                uuid: r.get(0)?,
+                username: r.get(1)?,
+            })
+        })
+        .optional()
     }
 
     pub fn privacy(&self, uuid: &str) -> rusqlite::Result<Privacy> {
-        let s: Option<String> = self
-            .c()
-            .query_row(
-                "SELECT privacy FROM players WHERE uuid = ?1",
-                params![uuid],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let c = self.read();
+        let mut st = c.prepare_cached("SELECT privacy FROM players WHERE uuid = ?1")?;
+        let s: Option<String> = st.query_row(params![uuid], |r| r.get(0)).optional()?;
         Ok(s.and_then(|s| Privacy::parse(&s)).unwrap_or(Privacy::All))
     }
 
     pub fn set_privacy(&self, uuid: &str, privacy: Privacy) -> rusqlite::Result<()> {
-        self.c().execute(
-            "UPDATE players SET privacy = ?2 WHERE uuid = ?1",
-            params![uuid, privacy.as_str()],
-        )?;
+        let c = self.write();
+        let mut st = c.prepare_cached("UPDATE players SET privacy = ?2 WHERE uuid = ?1")?;
+        st.execute(params![uuid, privacy.as_str()])?;
         Ok(())
     }
 
     pub fn relation(&self, me: &str, other: &str) -> rusqlite::Result<Relation> {
-        let c = self.c();
+        let c = self.read();
         let exists = |sql: &str, a: &str, b: &str| -> rusqlite::Result<bool> {
-            Ok(c.query_row(sql, params![a, b], |_| Ok(()))
-                .optional()?
-                .is_some())
+            let mut st = c.prepare_cached(sql)?;
+            Ok(st.query_row(params![a, b], |_| Ok(())).optional()?.is_some())
         };
         let block = "SELECT 1 FROM blocks WHERE blocker = ?1 AND blocked = ?2";
         if exists(block, me, other)? {
@@ -178,9 +257,8 @@ impl Db {
         Ok(Relation::None)
     }
 
-    fn players(&self, sql: &str, uuid: &str) -> rusqlite::Result<Vec<Player>> {
-        let c = self.c();
-        let mut st = c.prepare(sql)?;
+    fn players_with(c: &Connection, sql: &str, uuid: &str) -> rusqlite::Result<Vec<Player>> {
+        let mut st = c.prepare_cached(sql)?;
         let rows = st.query_map(params![uuid], |r| {
             Ok(Player {
                 uuid: r.get(0)?,
@@ -190,78 +268,123 @@ impl Db {
         rows.collect()
     }
 
-    pub fn friends(&self, uuid: &str) -> rusqlite::Result<Vec<Player>> {
-        self.players(
-            "SELECT p.uuid, p.username FROM friendships f
+    fn players(&self, sql: &str, uuid: &str) -> rusqlite::Result<Vec<Player>> {
+        let c = self.read();
+        Self::players_with(&c, sql, uuid)
+    }
+
+    const SQL_FRIENDS: &str = "SELECT p.uuid, p.username FROM friendships f
              JOIN players p ON p.uuid = CASE WHEN f.a = ?1 THEN f.b ELSE f.a END
-             WHERE f.a = ?1 OR f.b = ?1 ORDER BY p.username COLLATE NOCASE",
-            uuid,
-        )
+             WHERE f.a = ?1 OR f.b = ?1 ORDER BY p.username COLLATE NOCASE";
+    const SQL_INCOMING: &str = "SELECT p.uuid, p.username FROM requests r JOIN players p ON p.uuid = r.sender
+             WHERE r.receiver = ?1 ORDER BY r.created_at";
+    const SQL_OUTGOING: &str = "SELECT p.uuid, p.username FROM requests r JOIN players p ON p.uuid = r.receiver
+             WHERE r.sender = ?1 ORDER BY r.created_at";
+    const SQL_BLOCKED: &str = "SELECT p.uuid, p.username FROM blocks b JOIN players p ON p.uuid = b.blocked
+             WHERE b.blocker = ?1 ORDER BY p.username COLLATE NOCASE";
+
+    pub fn friends(&self, uuid: &str) -> rusqlite::Result<Vec<Player>> {
+        self.players(Self::SQL_FRIENDS, uuid)
+    }
+
+    /// Friend UUIDs only (no JOIN or sort), for fast in-memory cache refresh.
+    pub fn friend_uuids(&self, uuid: &str) -> rusqlite::Result<Vec<PlayerId>> {
+        let c = self.read();
+        let mut st = c.prepare_cached(
+            "SELECT CASE WHEN a = ?1 THEN b ELSE a END FROM friendships WHERE a = ?1 OR b = ?1",
+        )?;
+        let rows = st.query_map(params![uuid], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// Loads all four snapshot lists under one reader lock acquisition.
+    pub fn snapshot_lists(&self, uuid: &str) -> rusqlite::Result<SnapshotLists> {
+        let c = self.read();
+        Ok(SnapshotLists {
+            friends: Self::players_with(&c, Self::SQL_FRIENDS, uuid)?,
+            incoming: Self::players_with(&c, Self::SQL_INCOMING, uuid)?,
+            outgoing: Self::players_with(&c, Self::SQL_OUTGOING, uuid)?,
+            blocked: Self::players_with(&c, Self::SQL_BLOCKED, uuid)?,
+        })
+    }
+
+    /// Loads player metadata and all snapshot lists in one parallel reader acquisition.
+    pub fn connect_data(&self, uuid: &str) -> rusqlite::Result<ConnectData> {
+        let c = self.read();
+        let (username, privacy) = {
+            let mut st =
+                c.prepare_cached("SELECT username, privacy FROM players WHERE uuid = ?1")?;
+            st.query_row(params![uuid], |r| {
+                let name: String = r.get(0)?;
+                let priv_s: String = r.get(1)?;
+                Ok((name, Privacy::parse(&priv_s).unwrap_or(Privacy::All)))
+            })
+            .optional()?
+            .unwrap_or_else(|| (String::new(), Privacy::All))
+        };
+        Ok(ConnectData {
+            username,
+            privacy,
+            lists: SnapshotLists {
+                friends: Self::players_with(&c, Self::SQL_FRIENDS, uuid)?,
+                incoming: Self::players_with(&c, Self::SQL_INCOMING, uuid)?,
+                outgoing: Self::players_with(&c, Self::SQL_OUTGOING, uuid)?,
+                blocked: Self::players_with(&c, Self::SQL_BLOCKED, uuid)?,
+            },
+        })
     }
 
     pub fn friend_count(&self, uuid: &str) -> rusqlite::Result<usize> {
-        let n: i64 = self.c().query_row(
-            "SELECT COUNT(*) FROM friendships WHERE a = ?1 OR b = ?1",
-            params![uuid],
-            |r| r.get(0),
-        )?;
+        let c = self.read();
+        let mut st =
+            c.prepare_cached("SELECT COUNT(*) FROM friendships WHERE a = ?1 OR b = ?1")?;
+        let n: i64 = st.query_row(params![uuid], |r| r.get(0))?;
         Ok(n as usize)
     }
 
     pub fn incoming(&self, uuid: &str) -> rusqlite::Result<Vec<Player>> {
-        self.players(
-            "SELECT p.uuid, p.username FROM requests r JOIN players p ON p.uuid = r.sender
-             WHERE r.receiver = ?1 ORDER BY r.created_at",
-            uuid,
-        )
+        self.players(Self::SQL_INCOMING, uuid)
     }
 
     pub fn outgoing(&self, uuid: &str) -> rusqlite::Result<Vec<Player>> {
-        self.players(
-            "SELECT p.uuid, p.username FROM requests r JOIN players p ON p.uuid = r.receiver
-             WHERE r.sender = ?1 ORDER BY r.created_at",
-            uuid,
-        )
+        self.players(Self::SQL_OUTGOING, uuid)
     }
 
     pub fn blocked(&self, uuid: &str) -> rusqlite::Result<Vec<Player>> {
-        self.players(
-            "SELECT p.uuid, p.username FROM blocks b JOIN players p ON p.uuid = b.blocked
-             WHERE b.blocker = ?1 ORDER BY p.username COLLATE NOCASE",
-            uuid,
-        )
+        self.players(Self::SQL_BLOCKED, uuid)
     }
 
     /// Requests sent since `since` (Unix seconds), for the hourly limit.
     pub fn requests_sent_since(&self, uuid: &str, since: u64) -> rusqlite::Result<usize> {
-        let n: i64 = self.c().query_row(
+        let c = self.read();
+        let mut st = c.prepare_cached(
             "SELECT COUNT(*) FROM requests WHERE sender = ?1 AND created_at >= ?2",
-            params![uuid, since as i64],
-            |r| r.get(0),
         )?;
+        let n: i64 = st.query_row(params![uuid, since as i64], |r| r.get(0))?;
         Ok(n as usize)
     }
 
     pub fn add_request(&self, from: &str, to: &str, now: u64) -> rusqlite::Result<()> {
-        self.c().execute(
+        let c = self.write();
+        let mut st = c.prepare_cached(
             "INSERT OR IGNORE INTO requests (sender, receiver, created_at) VALUES (?1, ?2, ?3)",
-            params![from, to, now as i64],
         )?;
+        st.execute(params![from, to, now as i64])?;
         Ok(())
     }
 
     /// True when a request from `from` to `to` existed.
     pub fn remove_request(&self, from: &str, to: &str) -> rusqlite::Result<bool> {
-        Ok(self.c().execute(
-            "DELETE FROM requests WHERE sender = ?1 AND receiver = ?2",
-            params![from, to],
-        )? > 0)
+        let c = self.write();
+        let mut st =
+            c.prepare_cached("DELETE FROM requests WHERE sender = ?1 AND receiver = ?2")?;
+        Ok(st.execute(params![from, to])? > 0)
     }
 
     /// Makes two players friends and drops requests either way.
     pub fn add_friendship(&self, x: &str, y: &str, now: u64) -> rusqlite::Result<()> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
+        let mut c = self.write();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (a, b) = pair(x, y);
         tx.execute(
             "INSERT OR IGNORE INTO friendships (a, b, since) VALUES (?1, ?2, ?3)",
@@ -277,16 +400,15 @@ impl Db {
     /// True when they were friends.
     pub fn remove_friendship(&self, x: &str, y: &str) -> rusqlite::Result<bool> {
         let (a, b) = pair(x, y);
-        Ok(self.c().execute(
-            "DELETE FROM friendships WHERE a = ?1 AND b = ?2",
-            params![a, b],
-        )? > 0)
+        let c = self.write();
+        let mut st = c.prepare_cached("DELETE FROM friendships WHERE a = ?1 AND b = ?2")?;
+        Ok(st.execute(params![a, b])? > 0)
     }
 
     /// Blocking also ends a friendship and any request between them.
     pub fn block(&self, blocker: &str, blocked: &str) -> rusqlite::Result<()> {
-        let mut c = self.c();
-        let tx = c.transaction()?;
+        let mut c = self.write();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (a, b) = pair(blocker, blocked);
         tx.execute(
             "DELETE FROM friendships WHERE a = ?1 AND b = ?2",
@@ -304,10 +426,9 @@ impl Db {
     }
 
     pub fn unblock(&self, blocker: &str, blocked: &str) -> rusqlite::Result<()> {
-        self.c().execute(
-            "DELETE FROM blocks WHERE blocker = ?1 AND blocked = ?2",
-            params![blocker, blocked],
-        )?;
+        let c = self.write();
+        let mut st = c.prepare_cached("DELETE FROM blocks WHERE blocker = ?1 AND blocked = ?2")?;
+        st.execute(params![blocker, blocked])?;
         Ok(())
     }
 
@@ -317,38 +438,53 @@ impl Db {
         uuid: &PlayerId,
         expires_at: u64,
     ) -> rusqlite::Result<()> {
-        self.c().execute(
+        let c = self.write();
+        let mut st = c.prepare_cached(
             "INSERT INTO sessions (token_hash, uuid, expires_at) VALUES (?1, ?2, ?3)",
-            params![token_hash, uuid, expires_at as i64],
         )?;
+        st.execute(params![token_hash, uuid, expires_at as i64])?;
         Ok(())
     }
 
     /// The session's player, when it exists and hasn't expired.
     pub fn session(&self, token_hash: &str, now: u64) -> rusqlite::Result<Option<PlayerId>> {
-        self.c()
-            .query_row(
-                "SELECT uuid FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
-                params![token_hash, now as i64],
-                |r| r.get(0),
-            )
-            .optional()
+        Ok(self
+            .session_with_expiry(token_hash, now)?
+            .map(|(uuid, _)| uuid))
+    }
+
+    /// The session's player and expiry timestamp, when it exists and hasn't expired.
+    pub fn session_with_expiry(
+        &self,
+        token_hash: &str,
+        now: u64,
+    ) -> rusqlite::Result<Option<(PlayerId, u64)>> {
+        let c = self.read();
+        let mut st = c.prepare_cached(
+            "SELECT uuid, expires_at FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
+        )?;
+        st.query_row(params![token_hash, now as i64], |r| {
+            let uuid: PlayerId = r.get(0)?;
+            let exp: i64 = r.get(1)?;
+            Ok((uuid, exp.max(0) as u64))
+        })
+        .optional()
     }
 
     /// Sliding expiry: a used session lasts longer.
     pub fn extend_session(&self, token_hash: &str, expires_at: u64) -> rusqlite::Result<()> {
-        self.c().execute(
+        let c = self.write();
+        let mut st = c.prepare_cached(
             "UPDATE sessions SET expires_at = MAX(expires_at, ?2) WHERE token_hash = ?1",
-            params![token_hash, expires_at as i64],
         )?;
+        st.execute(params![token_hash, expires_at as i64])?;
         Ok(())
     }
 
     pub fn prune_sessions(&self, now: u64) -> rusqlite::Result<usize> {
-        self.c().execute(
-            "DELETE FROM sessions WHERE expires_at <= ?1",
-            params![now as i64],
-        )
+        let c = self.write();
+        let mut st = c.prepare_cached("DELETE FROM sessions WHERE expires_at <= ?1")?;
+        st.execute(params![now as i64])
     }
 }
 
@@ -420,5 +556,13 @@ mod tests {
         assert_eq!(db.privacy("a").unwrap(), Privacy::All);
         db.set_privacy("a", Privacy::None).unwrap();
         assert_eq!(db.privacy("a").unwrap(), Privacy::None);
+    }
+
+    #[test]
+    fn ping_and_checkpoint_succeed() {
+        let db = db();
+        db.ping().unwrap();
+        let (busy, _, _) = db.checkpoint().unwrap();
+        assert_eq!(busy, 0);
     }
 }

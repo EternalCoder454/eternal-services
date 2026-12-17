@@ -1,0 +1,27 @@
+# Caddy v2 reverse proxy for eternal-friends (HTTPS + WebSockets).
+#
+# Caddy terminates TLS automatically, upgrades WebSockets on /v1/ws, strips the
+# Server banner, adds strict security headers + API-only CSP, and sets
+# X-Forwarded-For to the real client IP by default (paired with
+# ETERNAL_FRIENDS_TRUST_PROXY=true).
+#
+# Zero-ephemeral-port Unix socket mode (recommended for >25k concurrent WS):
+#   Set ETERNAL_FRIENDS_LISTEN=unix:/run/eternal-friends/friends.sock and use:
+#     reverse_proxy unix//run/eternal-friends/friends.sock
+#   (In Docker Caddy, bind-mount `/run/eternal-friends:/run/eternal-friends` and
+#   no host TCP port 8080 needs to be opened at all.)
+
+friends.eterneon.net {
+	encode zstd gzip
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	reverse_proxy 127.0.0.1:8080
+}
