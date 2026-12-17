@@ -17,6 +17,7 @@ pub mod db;
 pub mod hub;
 pub mod mojang;
 pub mod rate_limit;
+pub mod ws;
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -155,17 +156,27 @@ pub fn router(app: Arc<App>) -> Router {
 
 fn spawn_maintenance(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(MAINTENANCE_INTERVAL);
-        tick.tick().await;
+        let mut maint_tick = tokio::time::interval(MAINTENANCE_INTERVAL);
+        maint_tick.tick().await;
+        let mut hb_tick = tokio::time::interval(hub::HEARTBEAT_STEP);
+        hb_tick.tick().await;
+        let mut slot = 0usize;
         loop {
-            tick.tick().await;
-            match app.db.prune_sessions(now()) {
-                Ok(n) if n > 0 => tracing::info!("pruned {n} expired sessions"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("periodic session prune failed: {e}"),
-            }
-            if let Err(e) = app.db.checkpoint_passive() {
-                tracing::warn!("periodic WAL checkpoint failed: {e}");
+            tokio::select! {
+                _ = hb_tick.tick() => {
+                    app.hub.tick_heartbeat(slot);
+                    slot = (slot + 1) & (hub::HEARTBEAT_SLOTS - 1);
+                }
+                _ = maint_tick.tick() => {
+                    match app.db.prune_sessions(now()) {
+                        Ok(n) if n > 0 => tracing::info!("pruned {n} expired sessions"),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("periodic session prune failed: {e}"),
+                    }
+                    if let Err(e) = app.db.checkpoint_passive() {
+                        tracing::warn!("periodic WAL checkpoint failed: {e}");
+                    }
+                }
             }
         }
     })

@@ -34,8 +34,8 @@ fn uuid_for(i: usize) -> String {
     format!("00000000-0000-4000-8000-{i:012x}")
 }
 
-fn rss_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
+fn rss_kib_of(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
         .ok()
         .and_then(|s| {
             s.lines()
@@ -44,6 +44,10 @@ fn rss_kib() -> u64 {
                 .and_then(|v| v.parse::<u64>().ok())
         })
         .unwrap_or(0)
+}
+
+fn rss_kib() -> u64 {
+    rss_kib_of(std::process::id())
 }
 
 async fn connect_ws(
@@ -57,6 +61,9 @@ async fn connect_ws(
     req.headers_mut()
         .insert("x-forwarded-for", client_ip.parse().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    if let MaybeTlsStream::Plain(tcp) = ws.get_ref() {
+        let _ = tcp.set_nodelay(true);
+    }
     // Consume initial Snapshot
     while let Some(Ok(frame)) = ws.next().await {
         if let Message::Text(t) = frame
@@ -477,9 +484,10 @@ async fn bench_memory_1000(dir: &std::path::Path) {
     // Note: in-process benchmark holds BOTH client + server socket buffers & TLS/WS state,
     // so server-only RSS per user is ~half of total delta.
     println!(
-        "MEM_BENCH ({n} live WS pairs in-process): rss_before={rss_before} KiB rss_after={rss_after} KiB delta={delta_kib} KiB (~{:.1} KiB/pair, est ~{:.1} KiB/server-conn)",
+        "MEM_BENCH ({n} live WS pairs in-process): rss_before={rss_before} KiB rss_after={rss_after} KiB delta={delta_kib} KiB (~{:.1} KiB/pair, est ~{:.1} KiB/server-conn, est ~{:.0} users/GiB)",
         delta_kib as f64 / n as f64,
-        (delta_kib as f64 / n as f64) / 2.0
+        (delta_kib as f64 / n as f64) / 2.0,
+        (1024.0 * 1024.0) / ((delta_kib as f64 / n as f64) / 2.0)
     );
 
     drop(clients);
@@ -487,8 +495,258 @@ async fn bench_memory_1000(dir: &std::path::Path) {
     let _ = server.await;
 }
 
+/// Spawns a separate child process running ONLY the `eternal-friends` server
+/// so we measure ground-truth server-only `VmRSS` via `/proc/<pid>/status`
+/// without any client-side tungstenite buffers polluting the reading.
+async fn bench_memory_server_only(dir: &std::path::Path) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let n1 = 1000usize;
+    let n_total = 2000usize;
+    let friends_per = 20usize;
+    let db_path = dir.join("bench_mem_srv.db");
+    let db = Db::open(&db_path).unwrap();
+    let t = now();
+    let mut tokens = Vec::with_capacity(n_total);
+    for i in 0..n_total {
+        let u = uuid_for(i);
+        db.upsert_player(&u, &format!("S{i}")).unwrap();
+        let tok = format!("srv-tok-{i}");
+        db.add_session(&hash_token(&tok), &u, t + 14 * 86_400)
+            .unwrap();
+        tokens.push(tok);
+    }
+    for i in 0..n_total {
+        for off in 1..=(friends_per / 2) {
+            let j = (i + off) % n_total;
+            db.add_friendship(&uuid_for(i), &uuid_for(j), t).unwrap();
+        }
+    }
+    drop(db);
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(exe)
+        .arg("--mem-server")
+        .arg(&db_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn --mem-server child");
+
+    let child_pid = child.id();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let addr = line.trim().to_owned();
+    let base_ws = format!("ws://{addr}");
+
+    // Warm up 1 connection so server allocator / tokio workers / SQLite pages are initialized.
+    let warmup = connect_ws(&base_ws, &tokens[0], "10.3.0.1").await;
+    drop(warmup);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let rss_before = rss_kib_of(child_pid);
+    let mut clients = Vec::with_capacity(n_total);
+    // Wave 1: 1,000 users (in batches of 100 to avoid transient handshake spike dominating RSS)
+    for chunk_start in (0..n1).step_by(100) {
+        let mut handles = Vec::with_capacity(100);
+        for (off, tok) in tokens[chunk_start..chunk_start + 100].iter().enumerate() {
+            let idx = chunk_start + off;
+            let base_ws = base_ws.clone();
+            let tok = tok.clone();
+            let ip = format!("10.4.{}.{}", idx / 250, (idx % 250) + 1);
+            handles.push(tokio::spawn(async move {
+                connect_ws(&base_ws, &tok, &ip).await
+            }));
+        }
+        for h in handles {
+            clients.push(h.await.unwrap());
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let rss_1k = rss_kib_of(child_pid);
+
+    // Wave 2: next 1,000 users (measures true marginal per-user RAM at steady state)
+    for chunk_start in (n1..n_total).step_by(100) {
+        let mut handles = Vec::with_capacity(100);
+        for (off, tok) in tokens[chunk_start..chunk_start + 100].iter().enumerate() {
+            let idx = chunk_start + off;
+            let base_ws = base_ws.clone();
+            let tok = tok.clone();
+            let ip = format!("10.5.{}.{}", (idx - n1) / 250, ((idx - n1) % 250) + 1);
+            handles.push(tokio::spawn(async move {
+                connect_ws(&base_ws, &tok, &ip).await
+            }));
+        }
+        for h in handles {
+            clients.push(h.await.unwrap());
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let rss_2k = rss_kib_of(child_pid);
+
+    let delta_2k = rss_2k.saturating_sub(rss_before);
+    let delta_marginal = rss_2k.saturating_sub(rss_1k);
+    let kib_total = delta_2k as f64 / n_total as f64;
+    let kib_marginal = delta_marginal as f64 / (n_total - n1) as f64;
+    let users_per_gib_total = (1024.0 * 1024.0) / kib_total.max(0.01);
+    let users_per_gib_marginal = (1024.0 * 1024.0) / kib_marginal.max(0.01);
+    println!(
+        "MEM_SERVER_ONLY ({n_total} live users, {friends_per} friends each): base={rss_before} KiB 1k={rss_1k} KiB 2k={rss_2k} KiB | total={kib_total:.2} KiB/user ({users_per_gib_total:.0} users/GiB) | marginal={kib_marginal:.2} KiB/user ({users_per_gib_marginal:.0} users/GiB)"
+    );
+
+    drop(clients);
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"quit\n");
+    }
+    let _ = child.wait();
+}
+
+async fn run_mem_server(db_path: &std::path::Path) {
+    use std::io::Read;
+    let db = Db::open(db_path).unwrap();
+    let app = App::new(
+        db,
+        Config {
+            session_server: "http://127.0.0.1:1".into(),
+            signing_key: SigningKey::from_bytes(&[8; 32]),
+            relays: Vec::new(),
+            trust_proxy: true,
+        },
+    );
+    let listener = eternal_friends::bind_tcp("127.0.0.1:0").unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    println!("{addr}");
+    let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16];
+        let _ = std::io::stdin().read(&mut buf);
+        let _ = shut_tx.send(());
+    });
+    let _ = eternal_friends::serve_with_shutdown(listener, app, async {
+        let _ = shut_rx.await;
+    })
+    .await;
+}
+
+/// Measures true end-to-end DM latency (sender -> SQLite WAL persist ->
+/// recipient DirectMessageReceived & sender DirectMessageSent) using TCP_NODELAY.
+async fn bench_dm_latency(dir: &std::path::Path) {
+    let db_path = dir.join("bench_dm_lat.db");
+    let db = Db::open(&db_path).unwrap();
+    let t = now();
+    let a_uuid = uuid_for(1);
+    let b_uuid = uuid_for(2);
+    db.upsert_player(&a_uuid, "Alice").unwrap();
+    db.upsert_player(&b_uuid, "Bob").unwrap();
+    db.add_friendship(&a_uuid, &b_uuid, t).unwrap();
+    let tok_a = "dm-lat-tok-a";
+    let tok_b = "dm-lat-tok-b";
+    db.add_session(&hash_token(tok_a), &a_uuid, t + 86_400)
+        .unwrap();
+    db.add_session(&hash_token(tok_b), &b_uuid, t + 86_400)
+        .unwrap();
+
+    let app = App::new(
+        db,
+        Config {
+            session_server: "http://127.0.0.1:1".into(),
+            signing_key: SigningKey::from_bytes(&[9; 32]),
+            relays: Vec::new(),
+            trust_proxy: true,
+        },
+    );
+    let listener = eternal_friends::bind_tcp("127.0.0.1:0").unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let base_ws = format!("ws://{addr}");
+    let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(eternal_friends::serve_with_shutdown(listener, app, async {
+        let _ = shut_rx.await;
+    }));
+
+    let mut a = connect_ws(&base_ws, tok_a, "10.2.0.1").await;
+    let mut b = connect_ws(&base_ws, tok_b, "10.2.0.2").await;
+    // Drain Bob's online presence update on Alice
+    while tokio::time::timeout(Duration::from_millis(5), a.next())
+        .await
+        .is_ok()
+    {}
+    while tokio::time::timeout(Duration::from_millis(5), b.next())
+        .await
+        .is_ok()
+    {}
+
+    // Warmup 2 DMs, then measure 10 DMs (stays under 15 chat msgs / 10s limit!)
+    let mut recv_us = Vec::with_capacity(10);
+    let mut ack_us = Vec::with_capacity(10);
+    for i in 0..12u32 {
+        let msg = ClientMessage::SendDirectMessage {
+            to_uuid: b_uuid.clone(),
+            text: format!("ping latency check #{i}"),
+            nonce: i,
+        };
+        let payload = serde_json::to_string(&msg).unwrap();
+        let t0 = Instant::now();
+        a.send(Message::Text(payload.into())).await.unwrap();
+
+        let (r_dt, a_dt) = tokio::join!(
+            async {
+                while let Some(Ok(Message::Text(txt))) = b.next().await {
+                    if matches!(
+                        serde_json::from_str::<ServerMessage>(&txt),
+                        Ok(ServerMessage::DirectMessageReceived { .. })
+                    ) {
+                        return t0.elapsed().as_secs_f64() * 1_000_000.0;
+                    }
+                }
+                0.0
+            },
+            async {
+                while let Some(Ok(Message::Text(txt))) = a.next().await {
+                    if matches!(
+                        serde_json::from_str::<ServerMessage>(&txt),
+                        Ok(ServerMessage::DirectMessageSent { .. })
+                    ) {
+                        return t0.elapsed().as_secs_f64() * 1_000_000.0;
+                    }
+                }
+                0.0
+            }
+        );
+        if i >= 2 {
+            recv_us.push(r_dt);
+            ack_us.push(a_dt);
+        }
+    }
+    recv_us.sort_by(f64::total_cmp);
+    ack_us.sort_by(f64::total_cmp);
+    let p = |v: &[f64], q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    println!(
+        "DM_LATENCY (persisted SQLite + live WS): deliver p50={:.0}us p95={:.0}us p99={:.0}us | ack p50={:.0}us p95={:.0}us p99={:.0}us",
+        p(&recv_us, 0.50),
+        p(&recv_us, 0.95),
+        p(&recv_us, 0.99),
+        p(&ack_us, 0.50),
+        p(&ack_us, 0.95),
+        p(&ack_us, 0.99),
+    );
+
+    drop(a);
+    drop(b);
+    let _ = shut_tx.send(());
+    let _ = server.await;
+}
+
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--mem-server") {
+        let db_path = std::path::Path::new(&args[2]);
+        run_mem_server(db_path).await;
+        return;
+    }
+
     let dir = std::env::temp_dir().join(format!(
         "eternal-friends-bench-{}",
         eternal_friends::random_hex(6)
@@ -497,7 +755,9 @@ async fn main() {
 
     bench_sqlite(&dir);
     bench_live_ws(&dir).await;
+    bench_dm_latency(&dir).await;
     bench_memory_1000(&dir).await;
+    bench_memory_server_only(&dir).await;
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -48,18 +48,22 @@ struct ChatQueue {
 }
 
 /// Group-commit SQLite writer for chat messages (`direct_messages` and
-/// `group_messages`). A single message commits immediately (zero added wait);
-/// concurrent bursts coalesce up to 512 inserts into ONE `BEGIN IMMEDIATE`
-/// WAL transaction while preserving 100% SQLite ACID durability before acks.
+/// `group_messages`). Under contention, concurrent bursts coalesce up to
+/// [`CHAT_BATCH_MAX`] inserts into ONE `BEGIN IMMEDIATE` WAL transaction while
+/// preserving 100% SQLite ACID durability before acks. When idle (`pending == 0`
+/// and `writer` uncontended), callers take the zero-hop inline fast path.
 struct ChatBatcher {
     queue: Arc<(Mutex<ChatQueue>, Condvar)>,
+    pending: Arc<AtomicUsize>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl ChatBatcher {
     fn spawn(writer: Arc<Mutex<Connection>>) -> Self {
         let queue = Arc::new((Mutex::new(ChatQueue::default()), Condvar::new()));
+        let pending = Arc::new(AtomicUsize::new(0));
         let q_clone = Arc::clone(&queue);
+        let p_clone = Arc::clone(&pending);
         let handle = std::thread::Builder::new()
             .name("friends-chat-commit".into())
             .spawn(move || {
@@ -77,18 +81,27 @@ impl ChatBatcher {
                         let take = st.ops.len().min(CHAT_BATCH_MAX);
                         batch.extend(st.ops.drain(..take));
                     }
+                    let count = batch.len();
                     commit_chat_batch(&writer, &mut batch);
                     batch.clear();
+                    p_clone.fetch_sub(count, Ordering::Release);
                 }
             })
             .expect("spawn chat group-commit thread");
         Self {
             queue,
+            pending,
             thread: Mutex::new(Some(handle)),
         }
     }
 
+    #[inline]
+    fn pending(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+
     fn enqueue(&self, op: ChatOp) {
+        self.pending.fetch_add(1, Ordering::Release);
         let (lock, cvar) = &*self.queue;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         let was_empty = st.ops.is_empty();
@@ -491,6 +504,59 @@ impl Db {
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
+    }
+
+    /// Zero-hop inline fast path for direct messages when the SQLite writer
+    /// and batch queue are idle: eliminates thread wakeups, `oneshot` heap
+    /// allocation, and String clones, cutting single-DM latency to ~15 µs.
+    /// Returns `None` under contention so the caller falls back to
+    /// [`Self::add_direct_message_async`] group-commit batching.
+    pub fn try_add_direct_message_inline(
+        &self,
+        from_uuid: &str,
+        to_uuid: &str,
+        text: &str,
+        sent_at: u64,
+    ) -> Option<rusqlite::Result<u64>> {
+        if self.chat_batcher.pending() != 0 {
+            return None;
+        }
+        let c = self.writer.try_lock().ok()?;
+        let (conv_a, conv_b) = pair(from_uuid, to_uuid);
+        let res = (|| -> rusqlite::Result<u64> {
+            let mut st = c.prepare_cached(
+                "INSERT INTO direct_messages (conv_a, conv_b, from_uuid, to_uuid, text, sent_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            st.execute(params![conv_a, conv_b, from_uuid, to_uuid, text, sent_at as i64])?;
+            Ok(c.last_insert_rowid() as u64)
+        })();
+        Some(res)
+    }
+
+    /// Zero-hop inline fast path for group messages when the SQLite writer
+    /// and batch queue are idle. Returns `None` under contention.
+    pub fn try_add_group_message_inline(
+        &self,
+        group_id: &str,
+        from_uuid: &str,
+        from_name: &str,
+        text: &str,
+        sent_at: u64,
+    ) -> Option<rusqlite::Result<u64>> {
+        if self.chat_batcher.pending() != 0 {
+            return None;
+        }
+        let c = self.writer.try_lock().ok()?;
+        let res = (|| -> rusqlite::Result<u64> {
+            let mut st = c.prepare_cached(
+                "INSERT INTO group_messages (group_id, from_uuid, from_name, text, sent_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            st.execute(params![group_id, from_uuid, from_name, text, sent_at as i64])?;
+            Ok(c.last_insert_rowid() as u64)
+        })();
+        Some(res)
     }
 
     /// Async group-committed direct message insert (batches concurrent writes

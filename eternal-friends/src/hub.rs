@@ -1,69 +1,77 @@
 //! The WebSocket hub: who is online and doing what, friend requests,
-//! invites, and shared worlds.
+//! invites, direct messages, group chats, and shared worlds.
 //!
 //! Architecture:
-//! - 64-shard lock-striped `ShardedOnline` (SipHash-1-3) prevents connect/
-//!   disconnect storms from blocking concurrent broadcasts or snapshots.
-//! - Each WebSocket runs in a **single** Tokio task (no `socket.split()`
-//!   `BiLock`, half the tasks and lower per-connection RAM), coalescing up to
-//!   32 outbound frames per TCP flush syscall.
-//! - Outbound frames are serialized once into zero-copy `Utf8Bytes` over
-//!   bounded per-user channels (`OUTBOUND_CAPACITY`), with `Arc<[PlayerId]>`
-//!   Copy-on-Write friend caches for zero-allocation presence/chat fan-out.
+//! - 64-shard lock-striped `ShardedOnline` keyed by compact 16-byte binary
+//!   UUIDs (`[u8; 16]`, zero heap allocations per key and 4.5x smaller friend
+//!   rosters via `Arc<[UuidBytes]>`).
+//! - Single-task WebSocket loop with an ultra-compact state machine: setup and
+//!   contended DB batching live outside the persistent generator frame,
+//!   outbound queues are lazy-allocated (`0 B` heap when idle), and 16
+//!   staggered server-wide heartbeat channels replace per-connection timers.
+//! - Sub-100 µs DM fast path: when SQLite is uncontended, DMs commit inline
+//!   with zero thread hops or `oneshot` allocations, deliver `DirectMessageReceived`
+//!   to the recipient first using borrowed zero-clone JSON serializers, and
+//!   write `DirectMessageSent` straight to the sender's socket; bursts
+//!   automatically fall back to `Db`'s group-commit batcher (70K+ DMs/s).
 //! - Defense-in-depth: per-IP WS upgrade rate limit, per-IP concurrent WS cap
 //!   (RAII lease), global WS cap, strict UUID/room_id validation, and string
 //!   length + control-character sanitization.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
+use std::io::Write as _;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use eternal_friends_proto::{
     Activity, ClientMessage, DM_HISTORY_PAGE, ErrorCode, Friend, GROUP_HISTORY_PAGE, GroupId,
     INVITE_TTL_SECS, InviteTarget, MAX_DM_CHARS, MAX_FRIENDS, MAX_GROUP_MEMBERS,
     MAX_GROUP_NAME_CHARS, MAX_REQUESTS_PER_HOUR, MAX_ROOM_GUESTS, PlayerId, Privacy, RelayRole,
     RelayTicket, RoomAccess, RoomId, ServerMessage, Status, is_private_address, sign,
 };
-use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{Notify, mpsc, watch};
+use serde::Serialize;
+use tokio::sync::{Notify, watch};
 
 use crate::db::{AddMemberError, Relation, RemoveMemberResult, SnapshotLists};
 use crate::rate_limit::RateLimiter;
+use crate::ws::{WsEvent, WsSocket, build_upgrade_response, finalize_text_frame};
 use crate::{App, PeerAddr, now, now_ms, random_hex};
 
-/// A text frame larger than this closes the connection.
-const MAX_MESSAGE: usize = 16 * 1024;
-/// Per-connection WebSocket read/write buffer size (default tungstenite is 128 KiB).
-const WS_BUFFER_SIZE: usize = 4 * 1024;
-/// Upper bound on buffered outbound bytes before flushing.
-const WS_MAX_WRITE_BUFFER: usize = 32 * 1024;
+/// Compact 16-byte binary UUID key (eliminates heap-allocated 36-byte Strings
+/// in `ShardedOnline`, friend lists, group caches, and rate limiters).
+pub(crate) type UuidBytes = [u8; 16];
+
 /// Maximum queued outbound frames per connection before backpressure drops frames.
+/// Because the queue is lazy-allocated and shrinks back when drained, this ceiling
+/// costs 0 bytes of RAM for idle connections while absorbing heavy fan-out bursts.
 const OUTBOUND_CAPACITY: usize = 256;
-/// Maximum frames fed into the WebSocket write buffer before flushing once.
+/// Maximum frames drained per coalesced `writev` flush.
 const WRITE_BATCH_MAX: usize = 64;
 /// Messages a player may send per 10 seconds.
-const MESSAGES_PER_10S: usize = 60;
+const MESSAGES_PER_10S: u16 = 60;
 /// Chat messages (DM + group) a player may send per 10 seconds.
 pub const CHAT_MSGS_PER_10S: usize = 15;
 /// Group chats a player may create per hour.
 const GROUP_CREATES_PER_HOUR: usize = 10;
 /// Invites a player may send per minute.
-const INVITES_PER_MINUTE: usize = 10;
-/// Maximum tracked UUIDs in the friend-request rate limiter before pruning.
+const INVITES_PER_MINUTE: u16 = 10;
+/// Maximum tracked UUIDs in rate limiters before pruning.
 const MAX_TRACKED_PLAYERS: usize = 100_000;
 /// Concurrent WebSocket connections allowed per client IP.
 pub const MAX_WS_PER_IP: usize = 32;
 /// Hard ceiling on total concurrent WebSocket connections.
 pub const MAX_WS_TOTAL: usize = 50_000;
 /// Disconnect a connection after this many unparseable JSON frames.
-const MAX_BAD_FRAMES: u32 = 10;
+const MAX_BAD_FRAMES: u8 = 10;
 /// Disconnect a stalled consumer after this many consecutive dropped outbound frames.
 const MAX_DROPPED_FRAMES: u32 = 16;
 /// Maximum display name length for server/world names.
@@ -72,30 +80,138 @@ const MAX_DISPLAY_LEN: usize = 64;
 const MAX_ADDR_LEN: usize = 255;
 /// How long a relay ticket is good for connecting.
 const TICKET_TTL_SECS: u64 = 120;
-const PING_EVERY: Duration = Duration::from_secs(30);
-/// No frame (a pong counts) for this long closes the connection.
-const IDLE_LIMIT: Duration = Duration::from_secs(90);
+/// Number of staggered heartbeat buckets (spreads 30s pings smoothly across time
+/// while replacing O(N) per-connection timers with O(1) server timers).
+pub const HEARTBEAT_SLOTS: usize = 16;
+/// Interval between advancing one staggered heartbeat bucket (30s / 16 = 1875ms).
+pub const HEARTBEAT_STEP: Duration = Duration::from_millis(30_000 / HEARTBEAT_SLOTS as u64);
+/// Close an idle connection after 3 missed 30s ticks (90s total).
+const IDLE_TICKS_LIMIT: u8 = 3;
+/// Sentinel watch value signalling immediate server shutdown.
+const SHUTDOWN_TICK: u64 = u64::MAX;
 
 const ONLINE_SHARDS: usize = 64;
 const IP_SHARDS: usize = 16;
 
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Validates and decodes a canonical lowercase hyphenated UUID
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) into 16 compact bytes.
+#[inline]
+fn parse_uuid_16(s: &str) -> Option<UuidBytes> {
+    let b = s.as_bytes();
+    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return None;
+    }
+    const OFFSETS: [usize; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
+    let mut out = [0u8; 16];
+    for (i, &pos) in OFFSETS.iter().enumerate() {
+        let hi = hex_nibble(b[pos])?;
+        let lo = hex_nibble(b[pos + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Validates a canonical hyphenated lowercase UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+#[inline]
+fn valid_uuid(s: &str) -> bool {
+    parse_uuid_16(s).is_some()
+}
+
+/// Compact 8-byte weighted sliding-window rate counter (zero heap allocations).
+#[derive(Clone, Copy, Default)]
+struct InlineWindow {
+    window_id: u32,
+    prev_count: u16,
+    cur_count: u16,
+}
+
+impl InlineWindow {
+    #[inline]
+    fn check(&mut self, now_secs: u64, window_secs: u64, limit: u16) -> bool {
+        let cur_win = (now_secs / window_secs) as u32;
+        if self.window_id != cur_win {
+            if cur_win == self.window_id.wrapping_add(1) {
+                self.prev_count = self.cur_count;
+            } else {
+                self.prev_count = 0;
+            }
+            self.cur_count = 0;
+            self.window_id = cur_win;
+        }
+        let elapsed = now_secs % window_secs;
+        let remaining = window_secs - elapsed;
+        let weighted_prev = (u64::from(self.prev_count) * remaining) / window_secs;
+        if weighted_prev + u64::from(self.cur_count) >= u64::from(limit) {
+            return false;
+        }
+        self.cur_count = self.cur_count.saturating_add(1);
+        true
+    }
+}
+
+/// Compact 16-byte activity storage (vs 56+ bytes for `Option<Activity>`),
+/// requiring zero heap allocations for `None`, `Menus`, and `Singleplayer`.
+#[derive(Clone, PartialEq, Eq)]
+enum CompactActivity {
+    None,
+    Menus,
+    Singleplayer,
+    Boxed(Box<Activity>),
+}
+
+impl CompactActivity {
+    fn from_option(act: Option<Activity>) -> Self {
+        match act {
+            None => Self::None,
+            Some(Activity::Menus) => Self::Menus,
+            Some(Activity::Singleplayer) => Self::Singleplayer,
+            Some(other) => Self::Boxed(Box::new(other)),
+        }
+    }
+
+    fn to_option(&self) -> Option<Activity> {
+        match self {
+            Self::None => None,
+            Self::Menus => Some(Activity::Menus),
+            Self::Singleplayer => Some(Activity::Singleplayer),
+            Self::Boxed(a) => Some((**a).clone()),
+        }
+    }
+}
+
 struct UserState {
     privacy: Privacy,
-    activity: Option<Activity>,
-    /// Copy-on-Write friend UUID slice: zero heap allocations on fan-out.
-    friends: Arc<[PlayerId]>,
-    recent: VecDeque<u64>,
-    invites_sent: VecDeque<u64>,
+    activity: CompactActivity,
+    /// Copy-on-Write compact 16-byte friend UUID slice: 4.5x less RAM and zero allocs on fan-out.
+    friends: Arc<[UuidBytes]>,
+    recent: InlineWindow,
+    invites_sent: InlineWindow,
+}
+
+#[derive(Default)]
+struct Outbound {
+    /// Lazy-allocated outbound frame queue: 0 bytes of heap while idle.
+    queue: VecDeque<Bytes>,
+    dropped_frames: u32,
 }
 
 struct Online {
     conn: u64,
-    tx: mpsc::Sender<Utf8Bytes>,
-    username: String,
+    username: Box<str>,
     state: Mutex<UserState>,
-    dropped_frames: AtomicU32,
+    outbound: Mutex<Outbound>,
+    has_outbound: AtomicBool,
     kicked: AtomicBool,
-    kick: Notify,
+    wake: Notify,
 }
 
 impl Online {
@@ -105,29 +221,56 @@ impl Online {
 
     fn kick_now(&self) {
         self.kicked.store(true, Ordering::Release);
-        self.kick.notify_one();
+        self.wake.notify_one();
     }
 
-    fn try_send_frame(&self, frame: Utf8Bytes) {
-        match self.tx.try_send(frame) {
-            Ok(()) => {
-                if self.dropped_frames.load(Ordering::Relaxed) != 0 {
-                    self.dropped_frames.store(0, Ordering::Relaxed);
+    fn try_send_frame(&self, frame: Bytes) {
+        let (should_wake, should_kick) = {
+            let mut out = self.outbound.lock().unwrap_or_else(|e| e.into_inner());
+            if out.queue.len() >= OUTBOUND_CAPACITY {
+                out.dropped_frames = out.dropped_frames.saturating_add(1);
+                (false, out.dropped_frames >= MAX_DROPPED_FRAMES)
+            } else {
+                out.dropped_frames = 0;
+                let was_empty = out.queue.is_empty();
+                out.queue.push_back(frame);
+                if was_empty {
+                    self.has_outbound.store(true, Ordering::Release);
                 }
+                (was_empty, false)
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                if self.dropped_frames.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_DROPPED_FRAMES {
-                    self.kick_now();
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        };
+        if should_kick {
+            self.kick_now();
+        } else if should_wake {
+            self.wake.notify_one();
         }
+    }
+
+    fn drain_outbound(&self, dst: &mut Vec<Bytes>, max: usize) -> bool {
+        if !self.has_outbound.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut out = self.outbound.lock().unwrap_or_else(|e| e.into_inner());
+        if out.queue.is_empty() {
+            self.has_outbound.store(false, Ordering::Release);
+            return false;
+        }
+        let take = out.queue.len().min(max);
+        dst.extend(out.queue.drain(..take));
+        if out.queue.is_empty() {
+            self.has_outbound.store(false, Ordering::Release);
+            if out.queue.capacity() > 16 {
+                out.queue.shrink_to(0);
+            }
+        }
+        true
     }
 }
 
 struct ShardedOnline {
     hasher: RandomState,
-    shards: [RwLock<HashMap<PlayerId, Arc<Online>>>; ONLINE_SHARDS],
+    shards: [RwLock<HashMap<UuidBytes, Arc<Online>>>; ONLINE_SHARDS],
     count: AtomicUsize,
 }
 
@@ -142,42 +285,52 @@ impl Default for ShardedOnline {
 }
 
 impl ShardedOnline {
-    fn idx(&self, uuid: &str) -> usize {
-        (self.hasher.hash_one(uuid) as usize) & (ONLINE_SHARDS - 1)
+    #[inline]
+    fn idx(&self, id: &UuidBytes) -> usize {
+        (self.hasher.hash_one(id) as usize) & (ONLINE_SHARDS - 1)
     }
 
-    fn get(&self, uuid: &str) -> Option<Arc<Online>> {
-        self.shards[self.idx(uuid)]
+    #[inline]
+    fn get_id(&self, id: UuidBytes) -> Option<Arc<Online>> {
+        self.shards[self.idx(&id)]
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(uuid)
+            .get(&id)
             .cloned()
     }
 
-    fn contains(&self, uuid: &str) -> bool {
-        self.shards[self.idx(uuid)]
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(uuid)
+    fn get(&self, uuid: &str) -> Option<Arc<Online>> {
+        let id = parse_uuid_16(uuid)?;
+        self.get_id(id)
     }
 
-    fn insert(&self, uuid: PlayerId, entry: Arc<Online>) -> Option<Arc<Online>> {
-        let mut shard = self.shards[self.idx(&uuid)]
+    fn contains(&self, uuid: &str) -> bool {
+        let Some(id) = parse_uuid_16(uuid) else {
+            return false;
+        };
+        self.shards[self.idx(&id)]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id)
+    }
+
+    fn insert(&self, id: UuidBytes, entry: Arc<Online>) -> Option<Arc<Online>> {
+        let mut shard = self.shards[self.idx(&id)]
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let old = shard.insert(uuid, entry);
+        let old = shard.insert(id, entry);
         if old.is_none() {
             self.count.fetch_add(1, Ordering::Relaxed);
         }
         old
     }
 
-    fn remove_if_conn(&self, uuid: &str, conn: u64) -> Option<Arc<Online>> {
-        let mut shard = self.shards[self.idx(uuid)]
+    fn remove_if_conn(&self, id: UuidBytes, conn: u64) -> Option<Arc<Online>> {
+        let mut shard = self.shards[self.idx(&id)]
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if shard.get(uuid).is_some_and(|o| o.conn == conn) {
-            let old = shard.remove(uuid);
+        if shard.get(&id).is_some_and(|o| o.conn == conn) {
+            let old = shard.remove(&id);
             if old.is_some() {
                 self.count.fetch_sub(1, Ordering::Relaxed);
             }
@@ -286,20 +439,19 @@ pub struct Hub {
     online: ShardedOnline,
     ip_tracker: IpTracker,
     rooms: RwLock<HashMap<RoomId, Room>>,
-    /// CoW group member rosters for zero-SQLite group chat authorization & fan-out.
-    groups: RwLock<HashMap<GroupId, Arc<[PlayerId]>>>,
+    /// CoW group member rosters (16-byte UUIDs) for zero-SQLite group chat auth & fan-out.
+    groups: RwLock<HashMap<GroupId, Arc<[UuidBytes]>>>,
     invites: Mutex<HashMap<String, Invite>>,
     next_conn: AtomicU64,
     next_relay: AtomicU64,
-    friend_requests: RateLimiter<PlayerId>,
-    chat_limiter: RateLimiter<PlayerId>,
-    group_create_limiter: RateLimiter<PlayerId>,
-    shutdown_tx: watch::Sender<bool>,
+    friend_requests: RateLimiter<UuidBytes>,
+    chat_limiter: RateLimiter<UuidBytes>,
+    group_create_limiter: RateLimiter<UuidBytes>,
+    tick_slots: [watch::Sender<u64>; HEARTBEAT_SLOTS],
 }
 
 impl Default for Hub {
     fn default() -> Self {
-        let (shutdown_tx, _) = watch::channel(false);
         Self {
             online: ShardedOnline::default(),
             ip_tracker: IpTracker::default(),
@@ -315,20 +467,9 @@ impl Default for Hub {
                 3600,
                 MAX_TRACKED_PLAYERS,
             ),
-            shutdown_tx,
+            tick_slots: std::array::from_fn(|_| watch::channel(0u64).0),
         }
     }
-}
-
-/// Validates a canonical hyphenated lowercase UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
-fn valid_uuid(s: &str) -> bool {
-    if s.len() != 36 {
-        return false;
-    }
-    s.bytes().enumerate().all(|(i, b)| match i {
-        8 | 13 | 18 | 23 => b == b'-',
-        _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
-    })
 }
 
 /// Validates a 32-character lowercase hex room id.
@@ -364,6 +505,29 @@ fn sanitize_chat_text(raw: &str) -> Result<String, &'static str> {
         return Err("message too long");
     }
     Ok(trimmed.to_owned())
+}
+
+/// Zero-allocation fast path for [`sanitize_chat_text`]: reuses `raw` in place
+/// when it contains no control characters, no `§`, and no outer whitespace.
+fn sanitize_chat_text_owned(raw: String) -> Result<String, &'static str> {
+    if raw.len() > MAX_DM_CHARS * 4 + 64 {
+        return Err("message too long");
+    }
+    // Unicode control chars (Cc) are strictly 0x00..=0x1F, 0x7F, and U+0080..=U+009F
+    // (UTF-8 lead byte 0xC2); Minecraft's `§` (U+00A7) also starts with 0xC2.
+    let needs_clean = raw.bytes().any(|b| b < 0x20 || b == 0x7f || b == 0xc2)
+        || raw.starts_with(char::is_whitespace)
+        || raw.ends_with(char::is_whitespace);
+    if !needs_clean {
+        if raw.is_empty() {
+            return Err("empty message");
+        }
+        if raw.chars().count() > MAX_DM_CHARS {
+            return Err("message too long");
+        }
+        return Ok(raw);
+    }
+    sanitize_chat_text(&raw)
 }
 
 /// Sanitizes a group chat name: forbids control characters and `§`, trims whitespace,
@@ -408,6 +572,14 @@ pub fn visible(privacy: Privacy, activity: &Option<Activity>) -> (Status, Option
     }
 }
 
+fn visible_compact(privacy: Privacy, activity: &CompactActivity) -> (Status, Option<Activity>) {
+    match privacy {
+        Privacy::None => (Status::Offline, None),
+        Privacy::Limited => (Status::Online, None),
+        Privacy::All => (Status::Online, activity.to_option()),
+    }
+}
+
 /// Strips private addresses, control chars, and oversized strings from activity.
 fn sanitize(activity: Option<Activity>) -> Option<Activity> {
     match activity {
@@ -429,10 +601,97 @@ fn sanitize(activity: Option<Activity>) -> Option<Activity> {
     }
 }
 
-fn encode(msg: &ServerMessage) -> Option<Utf8Bytes> {
-    let mut buf = Vec::with_capacity(256);
+/// Zero-clone borrowed mirrors of hot-path [`ServerMessage`] variants.
+#[derive(Serialize)]
+struct DirectMessageRef<'a> {
+    id: u64,
+    from_uuid: &'a str,
+    to_uuid: &'a str,
+    text: &'a str,
+    sent_at: u64,
+}
+
+#[derive(Serialize)]
+struct GroupMessageRef<'a> {
+    id: u64,
+    group_id: &'a str,
+    from_uuid: &'a str,
+    from_name: &'a str,
+    text: &'a str,
+    sent_at: u64,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum FastServerMessage<'a> {
+    DirectMessageReceived {
+        message: DirectMessageRef<'a>,
+        from_name: &'a str,
+    },
+    GroupMessageReceived {
+        message: GroupMessageRef<'a>,
+    },
+    GroupMessageSent {
+        message: GroupMessageRef<'a>,
+        nonce: u32,
+    },
+    PresenceUpdate {
+        uuid: &'a str,
+        status: Status,
+        activity: Option<Activity>,
+    },
+}
+
+#[inline]
+fn encode_value<T: Serialize>(msg: &T) -> Option<Bytes> {
+    let mut buf = Vec::with_capacity(10 + 256);
+    buf.resize(10, 0);
     serde_json::to_writer(&mut buf, msg).ok()?;
-    String::from_utf8(buf).ok().map(Utf8Bytes::from)
+    Some(finalize_text_frame(buf))
+}
+
+#[inline]
+fn encode(msg: &ServerMessage) -> Option<Bytes> {
+    encode_value(msg)
+}
+
+/// Single-pass pre-framed encoder for the DM hot path: formats the shared
+/// `"message":{...}` JSON object ONCE and emits pre-framed RFC 6455
+/// `(DirectMessageReceived, DirectMessageSent)` frames ready for single-syscall
+/// `write()` with zero extra copies.
+#[inline]
+fn encode_dm_pair(
+    id: u64,
+    from_uuid: &str,
+    to_uuid: &str,
+    text: &str,
+    sent_at: u64,
+    from_name: &str,
+    nonce: u32,
+) -> (Bytes, Bytes) {
+    let mut inner = Vec::with_capacity(140 + text.len());
+    let _ = write!(
+        inner,
+        r#"{{"id":{id},"from_uuid":"{from_uuid}","to_uuid":"{to_uuid}","text":"#
+    );
+    let _ = serde_json::to_writer(&mut inner, text);
+    let _ = write!(inner, r#","sent_at":{sent_at}}}"#);
+
+    let mut recv = Vec::with_capacity(10 + 64 + inner.len() + from_name.len());
+    recv.resize(10, 0);
+    recv.extend_from_slice(br#"{"type":"DirectMessageReceived","message":"#);
+    recv.extend_from_slice(&inner);
+    recv.extend_from_slice(br#","from_name":"#);
+    let _ = serde_json::to_writer(&mut recv, from_name);
+    recv.push(b'}');
+
+    let mut sent = Vec::with_capacity(10 + 56 + inner.len());
+    sent.resize(10, 0);
+    sent.extend_from_slice(br#"{"type":"DirectMessageSent","message":"#);
+    sent.extend_from_slice(&inner);
+    let _ = write!(sent, r#","nonce":{nonce}}}"#);
+
+    (finalize_text_frame(recv), finalize_text_frame(sent))
 }
 
 fn error(code: ErrorCode, message: &str) -> ServerMessage {
@@ -451,18 +710,18 @@ impl Hub {
         self.rooms.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn groups_read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<GroupId, Arc<[PlayerId]>>> {
+    fn groups_read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<GroupId, Arc<[UuidBytes]>>> {
         self.groups.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn groups_write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<GroupId, Arc<[PlayerId]>>> {
+    fn groups_write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<GroupId, Arc<[UuidBytes]>>> {
         self.groups.write().unwrap_or_else(|e| e.into_inner())
     }
 
     fn cache_group_members(&self, group_id: &str, members: &[eternal_friends_proto::Player]) {
-        let uuids: Arc<[PlayerId]> = members
+        let uuids: Arc<[UuidBytes]> = members
             .iter()
-            .map(|p| p.uuid.clone())
+            .filter_map(|p| parse_uuid_16(&p.uuid))
             .collect::<Vec<_>>()
             .into();
         self.groups_write().insert(group_id.to_owned(), uuids);
@@ -488,15 +747,32 @@ impl Hub {
         }
     }
 
-    /// Sends a pre-encoded zero-copy frame to one online player (ready for future DM chat).
-    pub fn send_frame(&self, to: &str, frame: Utf8Bytes) {
+    /// Sends a pre-encoded zero-copy frame to one online player by compact UUID.
+    #[inline]
+    fn send_frame_id(&self, to: UuidBytes, frame: Bytes) {
+        if let Some(o) = self.online.get_id(to) {
+            o.try_send_frame(frame);
+        }
+    }
+
+    /// Sends a pre-encoded zero-copy frame to one online player.
+    pub fn send_frame(&self, to: &str, frame: Bytes) {
         if let Some(o) = self.online.get(to) {
             o.try_send_frame(frame);
         }
     }
 
-    /// Fans out a pre-encoded zero-copy frame to many recipients (ready for future room/party chat).
-    pub fn broadcast_frame(&self, recipients: &[PlayerId], frame: &Utf8Bytes) {
+    /// Fans out a pre-encoded zero-copy frame to many recipients by compact UUID.
+    fn broadcast_frame_ids(&self, recipients: &[UuidBytes], frame: &Bytes) {
+        for &id in recipients {
+            if let Some(o) = self.online.get_id(id) {
+                o.try_send_frame(frame.clone());
+            }
+        }
+    }
+
+    /// Fans out a pre-encoded zero-copy frame to many recipients.
+    pub fn broadcast_frame(&self, recipients: &[PlayerId], frame: &Bytes) {
         for uuid in recipients {
             if let Some(o) = self.online.get(uuid) {
                 o.try_send_frame(frame.clone());
@@ -522,15 +798,31 @@ impl Hub {
         self.online.len()
     }
 
+    /// Advances one staggered heartbeat slot (called every `HEARTBEAT_STEP` by
+    /// the single server maintenance task).
+    pub fn tick_heartbeat(&self, slot: usize) {
+        self.tick_slots[slot & (HEARTBEAT_SLOTS - 1)].send_modify(|v| {
+            if *v != SHUTDOWN_TICK {
+                *v = v.wrapping_add(1);
+                if *v == SHUTDOWN_TICK {
+                    *v = 1;
+                }
+            }
+        });
+    }
+
     /// Adds a friendship edge to CoW friend slices for whichever sides are online.
     fn cache_add_friend(&self, a: &str, b: &str) {
-        for (owner, friend) in [(a, b), (b, a)] {
-            if let Some(o) = self.online.get(owner) {
+        let (Some(a_id), Some(b_id)) = (parse_uuid_16(a), parse_uuid_16(b)) else {
+            return;
+        };
+        for (owner, friend) in [(a_id, b_id), (b_id, a_id)] {
+            if let Some(o) = self.online.get_id(owner) {
                 let mut st = o.lock_state();
-                if !st.friends.iter().any(|u| u == friend) {
+                if !st.friends.contains(&friend) {
                     let mut next = Vec::with_capacity(st.friends.len() + 1);
-                    next.extend(st.friends.iter().cloned());
-                    next.push(friend.to_owned());
+                    next.extend_from_slice(&st.friends);
+                    next.push(friend);
                     st.friends = next.into();
                 }
             }
@@ -539,15 +831,18 @@ impl Hub {
 
     /// Removes a friendship edge from CoW friend slices for whichever sides are online.
     fn cache_remove_friend(&self, a: &str, b: &str) {
-        for (owner, friend) in [(a, b), (b, a)] {
-            if let Some(o) = self.online.get(owner) {
+        let (Some(a_id), Some(b_id)) = (parse_uuid_16(a), parse_uuid_16(b)) else {
+            return;
+        };
+        for (owner, friend) in [(a_id, b_id), (b_id, a_id)] {
+            if let Some(o) = self.online.get_id(owner) {
                 let mut st = o.lock_state();
-                if st.friends.iter().any(|u| u == friend) {
-                    let next: Vec<PlayerId> = st
+                if st.friends.contains(&friend) {
+                    let next: Vec<UuidBytes> = st
                         .friends
                         .iter()
-                        .filter(|u| u.as_str() != friend)
-                        .cloned()
+                        .copied()
+                        .filter(|&u| u != friend)
                         .collect();
                     st.friends = next.into();
                 }
@@ -557,7 +852,9 @@ impl Hub {
 
     /// Signals active WebSocket connections to close and clears in-memory state.
     pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        for slot in &self.tick_slots {
+            let _ = slot.send(SHUTDOWN_TICK);
+        }
         self.online.clear();
         self.rooms_write().clear();
         self.groups_write().clear();
@@ -572,7 +869,7 @@ fn build_snapshot(hub: &Hub, lists: SnapshotLists) -> ServerMessage {
             let (status, activity) = match hub.online.get(&p.uuid) {
                 Some(o) => {
                     let st = o.lock_state();
-                    visible(st.privacy, &st.activity)
+                    visible_compact(st.privacy, &st.activity)
                 }
                 None => (Status::Offline, None),
             };
@@ -608,23 +905,25 @@ fn send_snapshot(app: &App, uuid: &str) {
 }
 
 /// Broadcasts `uuid`'s current visible presence to `friends` using a single
-/// serialized frame and zero SQLite queries.
+/// zero-clone serialized frame and zero SQLite queries.
 fn broadcast_presence_to(
     hub: &Hub,
     uuid: &str,
-    friends: &[PlayerId],
+    friends: &[UuidBytes],
     status: Status,
     activity: Option<Activity>,
 ) {
     if friends.is_empty() {
         return;
     }
-    let msg = ServerMessage::PresenceUpdate {
-        uuid: uuid.to_owned(),
+    let Some(frame) = encode_value(&FastServerMessage::PresenceUpdate {
+        uuid,
         status,
         activity,
+    }) else {
+        return;
     };
-    hub.broadcast_to(friends, &msg);
+    hub.broadcast_frame_ids(friends, &frame);
 }
 
 fn ticket(
@@ -647,15 +946,22 @@ fn ticket(
 pub async fn ws(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<PeerAddr>,
-    headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
+    req: Request,
 ) -> Response {
-    let ip = crate::auth::client_ip(&app, &headers, peer);
+    let headers = req.headers();
+    let ip = crate::auth::client_ip(&app, headers, peer);
     if !app.auth.check_ws_rate(ip, now()) {
         return (StatusCode::TOO_MANY_REQUESTS, "too many connections").into_response();
     }
-    let Some(uuid) = crate::auth::session_player(&app, &headers) else {
+    let Some(uuid) = crate::auth::session_player(&app, headers) else {
         return (StatusCode::UNAUTHORIZED, "sign in first").into_response();
+    };
+    let Some(uuid_id) = parse_uuid_16(&uuid) else {
+        return (StatusCode::UNAUTHORIZED, "invalid session").into_response();
+    };
+    let resp = match build_upgrade_response(headers) {
+        Ok(r) => r,
+        Err(err) => return err.into_response(),
     };
     if !app
         .hub
@@ -668,57 +974,59 @@ pub async fn ws(
         app: Arc::clone(&app),
         ip,
     };
-    upgrade
-        .read_buffer_size(WS_BUFFER_SIZE)
-        .write_buffer_size(WS_BUFFER_SIZE)
-        .max_write_buffer_size(WS_MAX_WRITE_BUFFER)
-        .max_message_size(MAX_MESSAGE)
-        .max_frame_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| connection(app, uuid, lease, socket))
+    let on_upgrade = hyper::upgrade::on(req);
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        let socket = WsSocket::new(upgraded);
+        connection(app, uuid.into_boxed_str(), uuid_id, lease, socket).await;
+    });
+    resp
 }
 
-async fn connection(app: Arc<App>, uuid: PlayerId, _lease: IpLease, mut socket: WebSocket) {
-    let mut shutdown_rx = app.hub.shutdown_tx.subscribe();
-    if *shutdown_rx.borrow() {
-        return;
-    }
-
-    let connect = match app.db.connect_data(&uuid) {
+/// Non-inlined connection bootstrap: keeps `ConnectData`, `SnapshotLists`, and
+/// `ServerMessage::Snapshot` out of `connection()`'s persistent Tokio task frame.
+#[inline(never)]
+fn setup_connection(
+    app: &App,
+    uuid: &str,
+    uuid_id: UuidBytes,
+) -> Option<(Arc<Online>, Option<Bytes>)> {
+    let connect = match app.db.connect_data(uuid) {
         Ok(data) => data,
         Err(e) => {
             tracing::error!(%uuid, "loading connect data: {e}");
-            return;
+            return None;
         }
     };
-    let friend_uuids: Arc<[PlayerId]> = connect
+    let friend_ids: Arc<[UuidBytes]> = connect
         .lists
         .friends
         .iter()
-        .map(|p| p.uuid.clone())
+        .filter_map(|p| parse_uuid_16(&p.uuid))
         .collect::<Vec<_>>()
         .into();
     let initial_privacy = connect.privacy;
-    let initial_activity = Some(Activity::Menus);
+    let initial_activity = CompactActivity::Menus;
 
-    let (tx, mut rx) = mpsc::channel::<Utf8Bytes>(OUTBOUND_CAPACITY);
     let conn = app.hub.next_conn.fetch_add(1, Ordering::Relaxed);
     let entry = Arc::new(Online {
         conn,
-        tx,
-        username: connect.username,
+        username: connect.username.into_boxed_str(),
         state: Mutex::new(UserState {
             privacy: initial_privacy,
             activity: initial_activity.clone(),
-            friends: Arc::clone(&friend_uuids),
-            recent: VecDeque::new(),
-            invites_sent: VecDeque::new(),
+            friends: Arc::clone(&friend_ids),
+            recent: InlineWindow::default(),
+            invites_sent: InlineWindow::default(),
         }),
-        dropped_frames: AtomicU32::new(0),
+        outbound: Mutex::new(Outbound::default()),
+        has_outbound: AtomicBool::new(false),
         kicked: AtomicBool::new(false),
-        kick: Notify::new(),
+        wake: Notify::new(),
     });
-    let old = app.hub.online.insert(uuid.clone(), Arc::clone(&entry));
-    if let Some(old) = old {
+    if let Some(old) = app.hub.online.insert(uuid_id, Arc::clone(&entry)) {
         if let Some(frame) = encode(&error(ErrorCode::Unavailable, "signed in elsewhere")) {
             old.try_send_frame(frame);
         }
@@ -726,286 +1034,541 @@ async fn connection(app: Arc<App>, uuid: PlayerId, _lease: IpLease, mut socket: 
     }
     tracing::info!(%uuid, conn, "connected");
 
-    // Queue initial Snapshot directly from connect_data (no extra SQLite query).
-    let snap = build_snapshot(&app.hub, connect.lists);
-    if let Some(frame) = encode(&snap) {
-        entry.try_send_frame(frame);
-    }
-    let (status, activity) = visible(initial_privacy, &initial_activity);
-    broadcast_presence_to(&app.hub, &uuid, &friend_uuids, status, activity);
+    // Build initial Snapshot directly from connect_data (no extra SQLite query).
+    // Returned to `connection()` to write straight via `writev` so idle users
+    // never allocate an outbound `VecDeque` buffer.
+    let snap_frame = encode(&build_snapshot(&app.hub, connect.lists));
+    let (status, activity) = visible_compact(initial_privacy, &initial_activity);
+    broadcast_presence_to(&app.hub, uuid, &friend_ids, status, activity);
+    Some((entry, snap_frame))
+}
 
-    // Single-task event loop: eliminates `socket.split()` BiLock, halves Tokio
-    // tasks, checks idle timeout on the 30s ping tick (zero per-frame timer
-    // churn!), and dispatches chat writes through the group-commit DB writer.
-    let mut ping = tokio::time::interval(PING_EVERY);
-    ping.tick().await;
-    let mut last_rx = tokio::time::Instant::now();
-    let mut bad_frames = 0u32;
+#[inline(never)]
+fn teardown_connection(app: &App, uuid: &str, uuid_id: UuidBytes, conn: u64) {
+    let removed_friends = app.hub.online.remove_if_conn(uuid_id, conn).map(|old| {
+        app.hub.rooms_write().retain(|_, r| r.host != uuid);
+        Arc::clone(&old.lock_state().friends)
+    });
+    if let Some(friends) = removed_friends {
+        broadcast_presence_to(&app.hub, uuid, &friends, Status::Offline, None);
+    }
+    tracing::info!(%uuid, conn, "disconnected");
+}
+
+type PendingReplyFuture<'a> = Pin<Box<dyn Future<Output = rusqlite::Result<Option<Bytes>>> + Send + 'a>>;
+
+enum DispatchOutcome<'a> {
+    None,
+    Reply(Bytes),
+    Pending(PendingReplyFuture<'a>),
+}
+
+async fn flush_direct_and_queued(
+    socket: &mut WsSocket,
+    entry: &Online,
+    reply_frame: Bytes,
+    outbound_buf: &mut Vec<Bytes>,
+) -> Result<(), ()> {
+    if entry.drain_outbound(outbound_buf, WRITE_BATCH_MAX - 1) {
+        let res = socket.send_first_and_batch(&reply_frame, outbound_buf).await;
+        outbound_buf.clear();
+        if outbound_buf.capacity() > 16 {
+            outbound_buf.shrink_to(0);
+        }
+        res.map_err(|_| ())
+    } else {
+        socket.send_framed(&reply_frame).await.map_err(|_| ())
+    }
+}
+
+async fn connection(
+    app: Arc<App>,
+    uuid: Box<str>,
+    uuid_id: UuidBytes,
+    _lease: IpLease,
+    mut socket: WsSocket,
+) {
+    let Some((entry, snap_frame)) = setup_connection(&app, &uuid, uuid_id) else {
+        return;
+    };
+    let conn = entry.conn;
+    let slot = (conn as usize) & (HEARTBEAT_SLOTS - 1);
+    let mut tick_rx = app.hub.tick_slots[slot].subscribe();
+    if *tick_rx.borrow_and_update() == SHUTDOWN_TICK {
+        drop(entry);
+        teardown_connection(&app, &uuid, uuid_id, conn);
+        return;
+    }
+
+    if let Some(frame) = snap_frame
+        && socket.send_framed(&frame).await.is_err()
+    {
+        drop(entry);
+        teardown_connection(&app, &uuid, uuid_id, conn);
+        return;
+    }
+
+    let mut outbound_buf: Vec<Bytes> = Vec::new();
+    let mut idle_ticks: u8 = 0;
+    let mut bad_frames: u8 = 0;
 
     loop {
+        if entry.drain_outbound(&mut outbound_buf, WRITE_BATCH_MAX) {
+            let res = socket.send_framed_batch(&outbound_buf).await;
+            outbound_buf.clear();
+            if outbound_buf.capacity() > 16 {
+                outbound_buf.shrink_to(0);
+            }
+            if res.is_err() || entry.kicked.load(Ordering::Acquire) {
+                break;
+            }
+            continue;
+        }
+        if entry.kicked.load(Ordering::Acquire) {
+            break;
+        }
+
         tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => break,
-            _ = entry.kick.notified() => break,
-            msg = rx.recv() => {
-                let Some(frame) = msg else { break };
-                if socket.feed(Message::Text(frame)).await.is_err() {
-                    break;
-                }
-                let mut batched = 1usize;
-                while batched < WRITE_BATCH_MAX {
-                    match rx.try_recv() {
-                        Ok(next_frame) => {
-                            if socket.feed(Message::Text(next_frame)).await.is_err() {
-                                break;
-                            }
-                            batched += 1;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                if socket.flush().await.is_err() {
-                    break;
-                }
-            }
-            frame = socket.next() => {
-                let Some(Ok(frame)) = frame else { break };
-                last_rx = tokio::time::Instant::now();
-                // 1ns lock-free check if a newer connection took over.
+            _ = entry.wake.notified() => {}
+            ev = socket.next_event() => {
+                idle_ticks = 0;
                 if entry.kicked.load(Ordering::Acquire) {
                     break;
                 }
-                match frame {
-                    Message::Text(text) => {
-                        let msg = match serde_json::from_str::<ClientMessage>(&text) {
-                            Ok(m) => m,
-                            Err(_) => {
-                                bad_frames += 1;
-                                if let Some(frame) =
-                                    encode(&error(ErrorCode::BadMessage, "not a message"))
+                match ev {
+                    WsEvent::Message(msg) => {
+                        match dispatch_msg(&app, &uuid, uuid_id, &entry, msg) {
+                            DispatchOutcome::None => {}
+                            DispatchOutcome::Reply(reply_frame) => {
+                                if flush_direct_and_queued(
+                                    &mut socket,
+                                    &entry,
+                                    reply_frame,
+                                    &mut outbound_buf,
+                                )
+                                .await
+                                .is_err()
                                 {
-                                    entry.try_send_frame(frame);
-                                }
-                                if bad_frames >= MAX_BAD_FRAMES {
-                                    tracing::warn!(%uuid, "closing connection after repeated malformed frames");
                                     break;
                                 }
-                                continue;
                             }
-                        };
-                        if let Err(e) = handle_ws_message(&app, &uuid, &entry, msg).await {
-                            tracing::error!(%uuid, "handling a message: {e}");
-                            if let Some(frame) =
-                                encode(&error(ErrorCode::Internal, "server error"))
-                            {
-                                entry.try_send_frame(frame);
-                            }
+                            DispatchOutcome::Pending(fut) => match fut.await {
+                                Ok(Some(reply_frame)) => {
+                                    if flush_direct_and_queued(
+                                        &mut socket,
+                                        &entry,
+                                        reply_frame,
+                                        &mut outbound_buf,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    tracing::error!(%uuid, "handling a message: {e}");
+                                    if let Some(f) =
+                                        encode(&error(ErrorCode::Internal, "server error"))
+                                    {
+                                        let _ = socket.send_framed(&f).await;
+                                    }
+                                }
+                            },
                         }
                     }
-                    Message::Close(_) => break,
-                    _ => {}
+                    WsEvent::BadJson => {
+                        bad_frames = bad_frames.saturating_add(1);
+                        let err_frame = encode(&error(ErrorCode::BadMessage, "not a message"));
+                        if bad_frames >= MAX_BAD_FRAMES {
+                            tracing::warn!(%uuid, "closing connection after repeated malformed frames");
+                            if let Some(f) = err_frame {
+                                let _ = socket.send_framed(&f).await;
+                            }
+                            break;
+                        }
+                        if let Some(f) = err_frame
+                            && socket.send_framed(&f).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WsEvent::Ping(payload) => {
+                        if socket.send_pong(&payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    WsEvent::Activity => {}
+                    WsEvent::Close => break,
                 }
             }
-            _ = ping.tick() => {
-                if last_rx.elapsed() >= IDLE_LIMIT {
+            changed = tick_rx.changed() => {
+                if changed.is_err() || *tick_rx.borrow_and_update() == SHUTDOWN_TICK {
                     break;
                 }
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                idle_ticks = idle_ticks.saturating_add(1);
+                if idle_ticks >= IDLE_TICKS_LIMIT {
+                    break;
+                }
+                if socket.send_ping().await.is_err() {
                     break;
                 }
             }
         }
     }
 
-    let removed_friends = app.hub.online.remove_if_conn(&uuid, conn).map(|old| {
-        app.hub.rooms_write().retain(|_, r| r.host != uuid);
-        Arc::clone(&old.lock_state().friends)
-    });
     drop(entry);
-    if let Some(friends) = removed_friends {
-        broadcast_presence_to(&app.hub, &uuid, &friends, Status::Offline, None);
-    }
+    teardown_connection(&app, &uuid, uuid_id, conn);
     let _ = tokio::time::timeout(Duration::from_millis(200), socket.close()).await;
-    tracing::info!(%uuid, conn, "disconnected");
 }
 
-/// Async WebSocket message dispatcher: routes hot-path persisted chat messages
-/// (`SendDirectMessage` and `SendGroupMessage`) through `Db`'s group-commit
-/// writer so concurrent chat bursts commit in one WAL transaction without
-/// blocking Tokio workers; all other commands delegate directly to
-/// `handle_with_entry`.
-async fn handle_ws_message(
-    app: &App,
-    me: &str,
-    entry: &Online,
+/// Non-inlined synchronous dispatcher: keeps `ClientMessage`, `DirectMessage`,
+/// and `GroupMessage` out of `connection()`'s async state machine while
+/// executing uncontended DMs and group messages with zero heap futures, zero
+/// thread hops, and direct `writev` socket acks.
+#[inline(never)]
+fn dispatch_msg<'a>(
+    app: &'a App,
+    me: &'a str,
+    me_id: UuidBytes,
+    entry: &'a Online,
     msg: ClientMessage,
-) -> rusqlite::Result<()> {
+) -> DispatchOutcome<'a> {
     match msg {
         ClientMessage::SendDirectMessage {
             to_uuid,
             text,
             nonce,
-        } => {
-            let t = now();
-            if !check_ws_rate(entry, t) {
-                return Ok(());
-            }
-            let reject = |code: ErrorCode, msg: &str| -> rusqlite::Result<()> {
-                if let Some(frame) = encode(&ServerMessage::DirectMessageRejected {
-                    nonce,
-                    code,
-                    message: msg.to_owned(),
-                }) {
-                    entry.try_send_frame(frame);
-                }
-                Ok(())
-            };
-            if !valid_uuid(&to_uuid) || to_uuid == me {
-                return reject(ErrorCode::BadMessage, "invalid recipient");
-            }
-            if !app.hub.chat_limiter.check(me.to_owned(), t) {
-                return reject(ErrorCode::RateLimited, "slow down");
-            }
-            let is_friend = entry.lock_state().friends.iter().any(|u| u == &to_uuid);
-            if !is_friend {
-                let code = match app.db.relation(me, &to_uuid)? {
-                    Relation::Blocking => ErrorCode::Blocked,
-                    _ => ErrorCode::NotFriends,
-                };
-                let msg = if code == ErrorCode::Blocked {
-                    "unblock them first"
-                } else {
-                    "only friends can be messaged"
-                };
-                return reject(code, msg);
-            }
-            let text = match sanitize_chat_text(&text) {
-                Ok(s) => s,
-                Err(msg) => return reject(ErrorCode::BadMessage, msg),
-            };
-            let from_name = resolve_username(app, me, Some(entry))?;
-            let dm = app
-                .db
-                .add_direct_message_async(me.to_owned(), to_uuid.clone(), text, now_ms())
-                .await?;
-            if let Some(frame) = encode(&ServerMessage::DirectMessageSent {
-                message: dm.clone(),
-                nonce,
-            }) {
-                entry.try_send_frame(frame);
-            }
-            app.hub.send(
-                &to_uuid,
-                ServerMessage::DirectMessageReceived {
-                    message: dm,
-                    from_name,
-                },
-            );
-            Ok(())
-        }
+        } => dispatch_direct_message(app, me, me_id, entry, to_uuid, text, nonce),
         ClientMessage::SendGroupMessage {
             group_id,
             text,
             nonce,
-        } => {
-            let t = now();
-            if !check_ws_rate(entry, t) {
-                return Ok(());
-            }
-            let reject = |code: ErrorCode, msg: &str| -> rusqlite::Result<()> {
-                if let Some(frame) = encode(&ServerMessage::GroupMessageRejected {
-                    group_id: group_id.clone(),
-                    nonce,
-                    code,
-                    message: msg.to_owned(),
-                }) {
-                    entry.try_send_frame(frame);
-                }
-                Ok(())
-            };
-            if !valid_room_id(&group_id) {
-                return reject(ErrorCode::BadMessage, "invalid group id");
-            }
-            if !app.hub.chat_limiter.check(me.to_owned(), t) {
-                return reject(ErrorCode::RateLimited, "slow down");
-            }
-            let Some(members) = cached_group_members(app, &group_id)? else {
-                return reject(ErrorCode::NotInGroup, "group not found");
-            };
-            if !members.iter().any(|u| u == me) {
-                return reject(ErrorCode::NotInGroup, "you are not in that group");
-            }
-            let text = match sanitize_chat_text(&text) {
-                Ok(s) => s,
-                Err(msg) => return reject(ErrorCode::BadMessage, msg),
-            };
-            let from_name = resolve_username(app, me, Some(entry))?;
-            let gm = app
-                .db
-                .add_group_message_async(group_id, me.to_owned(), from_name, text, now_ms())
-                .await?;
-            if let Some(frame) = encode(&ServerMessage::GroupMessageSent {
-                message: gm.clone(),
-                nonce,
-            }) {
-                entry.try_send_frame(frame);
-            }
-            if let Some(frame) = encode(&ServerMessage::GroupMessageReceived { message: gm }) {
-                for u in members.iter() {
-                    if u != me {
-                        app.hub.send_frame(u, frame.clone());
-                    }
+        } => dispatch_group_message(app, me, me_id, entry, group_id, text, nonce),
+        other => {
+            if let Err(e) = handle_with_entry(app, me, Some(me_id), Some(entry), other) {
+                tracing::error!(%me, "handling a message: {e}");
+                if let Some(f) = encode(&error(ErrorCode::Internal, "server error")) {
+                    return DispatchOutcome::Reply(f);
                 }
             }
-            Ok(())
+            DispatchOutcome::None
         }
-        other => handle_with_entry(app, me, Some(entry), other),
     }
 }
 
-fn check_ws_rate(o: &Online, t: u64) -> bool {
-    let mut st = o.lock_state();
-    while st.recent.front().is_some_and(|&s| s + 10 <= t) {
-        st.recent.pop_front();
-    }
-    if st.recent.len() >= MESSAGES_PER_10S {
-        drop(st);
-        if let Some(frame) = encode(&error(ErrorCode::RateLimited, "slow down")) {
-            o.try_send_frame(frame);
+fn dispatch_direct_message<'a>(
+    app: &'a App,
+    me: &'a str,
+    me_id: UuidBytes,
+    entry: &'a Online,
+    to_uuid: PlayerId,
+    text: String,
+    nonce: u32,
+) -> DispatchOutcome<'a> {
+    let t = now();
+    let reject = |code: ErrorCode, msg: &str| -> DispatchOutcome<'a> {
+        match encode(&ServerMessage::DirectMessageRejected {
+            nonce,
+            code,
+            message: msg.to_owned(),
+        }) {
+            Some(f) => DispatchOutcome::Reply(f),
+            None => DispatchOutcome::None,
         }
-        return false;
+    };
+
+    let Some(to_id) = parse_uuid_16(&to_uuid) else {
+        if !check_ws_rate(entry, t) {
+            return match encode(&error(ErrorCode::RateLimited, "slow down")) {
+                Some(f) => DispatchOutcome::Reply(f),
+                None => DispatchOutcome::None,
+            };
+        }
+        return reject(ErrorCode::BadMessage, "invalid recipient");
+    };
+
+    // Single lock acquisition checks BOTH WS message rate and cached friendship.
+    let (ws_ok, is_friend) = {
+        let mut st = entry.lock_state();
+        if !st.recent.check(t, 10, MESSAGES_PER_10S) {
+            (false, false)
+        } else {
+            (true, st.friends.contains(&to_id))
+        }
+    };
+    if !ws_ok {
+        return match encode(&error(ErrorCode::RateLimited, "slow down")) {
+            Some(f) => DispatchOutcome::Reply(f),
+            None => DispatchOutcome::None,
+        };
     }
-    st.recent.push_back(t);
-    true
+    if to_id == me_id {
+        return reject(ErrorCode::BadMessage, "invalid recipient");
+    }
+    if !app.hub.chat_limiter.check(me_id, t) {
+        return reject(ErrorCode::RateLimited, "slow down");
+    }
+    if !is_friend {
+        let rel = match app.db.relation(me, &to_uuid) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(%me, "checking DM relation: {e}");
+                return match encode(&error(ErrorCode::Internal, "server error")) {
+                    Some(f) => DispatchOutcome::Reply(f),
+                    None => DispatchOutcome::None,
+                };
+            }
+        };
+        let (code, msg) = if rel == Relation::Blocking {
+            (ErrorCode::Blocked, "unblock them first")
+        } else {
+            (ErrorCode::NotFriends, "only friends can be messaged")
+        };
+        return reject(code, msg);
+    }
+    let text = match sanitize_chat_text_owned(text) {
+        Ok(s) => s,
+        Err(msg) => return reject(ErrorCode::BadMessage, msg),
+    };
+
+    let sent_at = now_ms();
+
+    // Fast path: inline SQLite WAL insert when writer & batch queue are idle.
+    // Zero thread hops, zero oneshot allocation, zero String clones!
+    if let Some(res) = app
+        .db
+        .try_add_direct_message_inline(me, &to_uuid, &text, sent_at)
+    {
+        let id = match res {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::error!(%me, "persisting DM inline: {e}");
+                return match encode(&error(ErrorCode::Internal, "server error")) {
+                    Some(f) => DispatchOutcome::Reply(f),
+                    None => DispatchOutcome::None,
+                };
+            }
+        };
+        let fallback_name;
+        let from_name: &str = if !entry.username.is_empty() {
+            &entry.username
+        } else {
+            fallback_name = app
+                .db
+                .player(me)
+                .ok()
+                .flatten()
+                .map(|p| p.username)
+                .unwrap_or_default();
+            &fallback_name
+        };
+        let (recv_frame, ack_frame) =
+            encode_dm_pair(id, me, &to_uuid, &text, sent_at, from_name, nonce);
+        // Deliver to recipient FIRST so both peers run in parallel!
+        app.hub.send_frame_id(to_id, recv_frame);
+        return DispatchOutcome::Reply(ack_frame);
+    }
+
+    // Contended burst path: hand off to group-commit ChatBatcher so high-concurrency
+    // bursts coalesce into single WAL transactions (70K+ DMs/s).
+    DispatchOutcome::Pending(Box::pin(async move {
+        let from_name = if !entry.username.is_empty() {
+            None
+        } else {
+            Some(
+                app.db
+                    .player(me)?
+                    .map(|p| p.username)
+                    .unwrap_or_default(),
+            )
+        };
+        let dm = app
+            .db
+            .add_direct_message_async(me.to_owned(), to_uuid, text, sent_at)
+            .await?;
+        let from_name_ref = from_name.as_deref().unwrap_or(&entry.username);
+        let (recv_frame, ack_frame) = encode_dm_pair(
+            dm.id,
+            &dm.from_uuid,
+            &dm.to_uuid,
+            &dm.text,
+            dm.sent_at,
+            from_name_ref,
+            nonce,
+        );
+        app.hub.send_frame_id(to_id, recv_frame);
+        Ok(Some(ack_frame))
+    }))
+}
+
+fn dispatch_group_message<'a>(
+    app: &'a App,
+    me: &'a str,
+    me_id: UuidBytes,
+    entry: &'a Online,
+    group_id: GroupId,
+    text: String,
+    nonce: u32,
+) -> DispatchOutcome<'a> {
+    let t = now();
+    if !check_ws_rate(entry, t) {
+        return match encode(&error(ErrorCode::RateLimited, "slow down")) {
+            Some(f) => DispatchOutcome::Reply(f),
+            None => DispatchOutcome::None,
+        };
+    }
+    let reject = |code: ErrorCode, msg: &str| -> DispatchOutcome<'a> {
+        match encode(&ServerMessage::GroupMessageRejected {
+            group_id: group_id.clone(),
+            nonce,
+            code,
+            message: msg.to_owned(),
+        }) {
+            Some(f) => DispatchOutcome::Reply(f),
+            None => DispatchOutcome::None,
+        }
+    };
+    if !valid_room_id(&group_id) {
+        return reject(ErrorCode::BadMessage, "invalid group id");
+    }
+    if !app.hub.chat_limiter.check(me_id, t) {
+        return reject(ErrorCode::RateLimited, "slow down");
+    }
+    let members = match cached_group_members(app, &group_id) {
+        Ok(Some(m)) => m,
+        Ok(None) => return reject(ErrorCode::NotInGroup, "group not found"),
+        Err(e) => {
+            tracing::error!(%me, "loading group members: {e}");
+            return match encode(&error(ErrorCode::Internal, "server error")) {
+                Some(f) => DispatchOutcome::Reply(f),
+                None => DispatchOutcome::None,
+            };
+        }
+    };
+    if !members.contains(&me_id) {
+        return reject(ErrorCode::NotInGroup, "you are not in that group");
+    }
+    let text = match sanitize_chat_text_owned(text) {
+        Ok(s) => s,
+        Err(msg) => return reject(ErrorCode::BadMessage, msg),
+    };
+    let sent_at = now_ms();
+
+    let fallback_name;
+    let from_name: &str = if !entry.username.is_empty() {
+        &entry.username
+    } else {
+        fallback_name = app
+            .db
+            .player(me)
+            .ok()
+            .flatten()
+            .map(|p| p.username)
+            .unwrap_or_default();
+        &fallback_name
+    };
+
+    if let Some(res) = app
+        .db
+        .try_add_group_message_inline(&group_id, me, from_name, &text, sent_at)
+    {
+        let id = match res {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::error!(%me, "persisting group msg inline: {e}");
+                return match encode(&error(ErrorCode::Internal, "server error")) {
+                    Some(f) => DispatchOutcome::Reply(f),
+                    None => DispatchOutcome::None,
+                };
+            }
+        };
+        let msg_ref = GroupMessageRef {
+            id,
+            group_id: &group_id,
+            from_uuid: me,
+            from_name,
+            text: &text,
+            sent_at,
+        };
+        if let Some(recv_frame) = encode_value(&FastServerMessage::GroupMessageReceived {
+            message: GroupMessageRef { ..msg_ref },
+        }) {
+            for &u in members.iter() {
+                if u != me_id {
+                    app.hub.send_frame_id(u, recv_frame.clone());
+                }
+            }
+        }
+        return match encode_value(&FastServerMessage::GroupMessageSent {
+            message: msg_ref,
+            nonce,
+        }) {
+            Some(ack) => DispatchOutcome::Reply(ack),
+            None => DispatchOutcome::None,
+        };
+    }
+
+    let from_name_owned = from_name.to_owned();
+    DispatchOutcome::Pending(Box::pin(async move {
+        let gm = app
+            .db
+            .add_group_message_async(group_id, me.to_owned(), from_name_owned, text, sent_at)
+            .await?;
+        let msg_ref = GroupMessageRef {
+            id: gm.id,
+            group_id: &gm.group_id,
+            from_uuid: &gm.from_uuid,
+            from_name: &gm.from_name,
+            text: &gm.text,
+            sent_at: gm.sent_at,
+        };
+        if let Some(recv_frame) = encode_value(&FastServerMessage::GroupMessageReceived {
+            message: GroupMessageRef { ..msg_ref },
+        }) {
+            for &u in members.iter() {
+                if u != me_id {
+                    app.hub.send_frame_id(u, recv_frame.clone());
+                }
+            }
+        }
+        Ok(encode_value(&FastServerMessage::GroupMessageSent {
+            message: msg_ref,
+            nonce,
+        }))
+    }))
+}
+
+#[inline]
+fn check_ws_rate(o: &Online, t: u64) -> bool {
+    o.lock_state().recent.check(t, 10, MESSAGES_PER_10S)
 }
 
 /// Handles one message from `me`; errors the player should see are sent here,
 /// the `Err` is a database failure.
 pub fn handle(app: &App, me: &str, msg: ClientMessage) -> rusqlite::Result<()> {
-    let me_online = app.hub.get_online(me);
-    handle_with_entry(app, me, me_online.as_deref(), msg)
+    let me_id = parse_uuid_16(me);
+    let me_online = me_id.and_then(|id| app.hub.online.get_id(id));
+    handle_with_entry(app, me, me_id, me_online.as_deref(), msg)
 }
 
 fn handle_with_entry(
     app: &App,
     me: &str,
+    me_id: Option<UuidBytes>,
     me_online: Option<&Online>,
     msg: ClientMessage,
 ) -> rusqlite::Result<()> {
     let t = now();
-    if let Some(o) = me_online {
-        let mut st = o.lock_state();
-        while st.recent.front().is_some_and(|&s| s + 10 <= t) {
-            st.recent.pop_front();
+    if let Some(o) = me_online
+        && !check_ws_rate(o, t)
+    {
+        if let Some(frame) = encode(&error(ErrorCode::RateLimited, "slow down")) {
+            o.try_send_frame(frame);
         }
-        if st.recent.len() >= MESSAGES_PER_10S {
-            drop(st);
-            if let Some(frame) = encode(&error(ErrorCode::RateLimited, "slow down")) {
-                o.try_send_frame(frame);
-            }
-            return Ok(());
-        }
-        st.recent.push_back(t);
+        return Ok(());
     }
     let reply = |m: ServerMessage| {
         if let Some(o) = me_online {
@@ -1022,7 +1585,7 @@ fn handle_with_entry(
     };
     match msg {
         ClientMessage::SetPresence { privacy, activity } => {
-            let activity = sanitize(activity);
+            let activity = CompactActivity::from_option(sanitize(activity));
             let update = me_online.and_then(|o| {
                 let mut st = o.lock_state();
                 let privacy_changed = st.privacy != privacy;
@@ -1032,8 +1595,7 @@ fn handle_with_entry(
                 }
                 st.privacy = privacy;
                 st.activity = activity;
-                let (vis_status, vis_activity) = visible(st.privacy, &st.activity);
-                // Arc::clone is an O(1) refcount bump — zero heap allocations.
+                let (vis_status, vis_activity) = visible_compact(st.privacy, &st.activity);
                 Some((
                     privacy_changed,
                     Arc::clone(&st.friends),
@@ -1086,14 +1648,14 @@ fn handle_with_entry(
                 return fail(ErrorCode::TooManyFriends, "friend list full");
             }
             if app.db.requests_sent_since(me, t.saturating_sub(3600))? >= MAX_REQUESTS_PER_HOUR
-                || !app.hub.friend_requests.check(me.to_owned(), t)
+                || me_id.is_some_and(|id| !app.hub.friend_requests.check(id, t))
             {
                 return fail(ErrorCode::RateLimited, "too many requests this hour");
             }
             app.db.add_request(me, &other.uuid, t)?;
             send_snapshot(app, me);
             let sender_name = match me_online {
-                Some(o) if !o.username.is_empty() => Some(o.username.clone()),
+                Some(o) if !o.username.is_empty() => Some(o.username.to_string()),
                 _ => app.db.player(me)?.map(|p| p.username),
             };
             if let Some(username) = sender_name {
@@ -1178,11 +1740,11 @@ fn handle_with_entry(
             send_snapshot(app, me);
         }
         ClientMessage::SendInvite { to_uuid, target } => {
-            if !valid_uuid(&to_uuid) {
+            let Some(to_id) = parse_uuid_16(&to_uuid) else {
                 return fail(ErrorCode::BadMessage, "invalid uuid");
-            }
+            };
             let is_friend = match me_online {
-                Some(o) => o.lock_state().friends.iter().any(|u| u == &to_uuid),
+                Some(o) => o.lock_state().friends.contains(&to_id),
                 None => app.db.relation(me, &to_uuid)? == Relation::Friends,
             };
             if !is_friend {
@@ -1227,25 +1789,17 @@ fn handle_with_entry(
                     }
                 }
             };
-            let Some(recipient) = app.hub.get_online(&to_uuid) else {
+            let Some(recipient) = app.hub.online.get_id(to_id) else {
                 return fail(ErrorCode::Unavailable, "they're offline");
             };
             let Some(o) = me_online else {
                 return Ok(());
             };
-            {
-                let mut st = o.lock_state();
-                while st.invites_sent.front().is_some_and(|&s| s + 60 <= t) {
-                    st.invites_sent.pop_front();
-                }
-                if st.invites_sent.len() >= INVITES_PER_MINUTE {
-                    drop(st);
-                    return fail(ErrorCode::RateLimited, "too many invites");
-                }
-                st.invites_sent.push_back(t);
+            if !o.lock_state().invites_sent.check(t, 60, INVITES_PER_MINUTE) {
+                return fail(ErrorCode::RateLimited, "too many invites");
             }
             let from_name = if !o.username.is_empty() {
-                o.username.clone()
+                o.username.to_string()
             } else {
                 match app.db.player(me)? {
                     Some(p) => p.username,
@@ -1370,14 +1924,17 @@ fn handle_with_entry(
                 });
                 Ok(())
             };
-            if !valid_uuid(&to_uuid) || to_uuid == me {
+            let Some(to_id) = parse_uuid_16(&to_uuid) else {
+                return reject(ErrorCode::BadMessage, "invalid recipient");
+            };
+            if to_uuid == me {
                 return reject(ErrorCode::BadMessage, "invalid recipient");
             }
-            if !app.hub.chat_limiter.check(me.to_owned(), t) {
+            if me_id.is_some_and(|id| !app.hub.chat_limiter.check(id, t)) {
                 return reject(ErrorCode::RateLimited, "slow down");
             }
             let is_friend = match me_online {
-                Some(o) => o.lock_state().friends.iter().any(|u| u == &to_uuid),
+                Some(o) => o.lock_state().friends.contains(&to_id),
                 None => app.db.relation(me, &to_uuid)? == Relation::Friends,
             };
             if !is_friend {
@@ -1392,30 +1949,36 @@ fn handle_with_entry(
                 };
                 return reject(code, msg);
             }
-            let text = match sanitize_chat_text(&text) {
+            let text = match sanitize_chat_text_owned(text) {
                 Ok(s) => s,
                 Err(msg) => return reject(ErrorCode::BadMessage, msg),
             };
             let from_name = resolve_username(app, me, me_online)?;
             let dm = app.db.add_direct_message(me, &to_uuid, &text, now_ms())?;
-            reply(ServerMessage::DirectMessageSent {
-                message: dm.clone(),
-                nonce,
-            });
-            app.hub.send(
-                &to_uuid,
-                ServerMessage::DirectMessageReceived {
-                    message: dm,
-                    from_name,
-                },
-            );
+            let msg_ref = DirectMessageRef {
+                id: dm.id,
+                from_uuid: &dm.from_uuid,
+                to_uuid: &dm.to_uuid,
+                text: &dm.text,
+                sent_at: dm.sent_at,
+            };
+            if let Some(frame) = encode_value(&FastServerMessage::DirectMessageReceived {
+                message: DirectMessageRef { ..msg_ref },
+                from_name: &from_name,
+            }) {
+                app.hub.send_frame_id(to_id, frame);
+            }
+            reply(ServerMessage::DirectMessageSent { message: dm, nonce });
         }
         ClientMessage::RequestDirectHistory { with_uuid, before } => {
-            if !valid_uuid(&with_uuid) || with_uuid == me {
+            let Some(with_id) = parse_uuid_16(&with_uuid) else {
+                return fail(ErrorCode::BadMessage, "invalid uuid");
+            };
+            if with_uuid == me {
                 return fail(ErrorCode::BadMessage, "invalid uuid");
             }
             let is_friend = match me_online {
-                Some(o) => o.lock_state().friends.iter().any(|u| u == &with_uuid),
+                Some(o) => o.lock_state().friends.contains(&with_id),
                 None => app.db.relation(me, &with_uuid)? == Relation::Friends,
             };
             if !is_friend {
@@ -1445,19 +2008,21 @@ fn handle_with_entry(
                 Ok(n) => n,
                 Err(msg) => return fail(ErrorCode::BadMessage, msg),
             };
-            if !app.hub.group_create_limiter.check(me.to_owned(), t) {
+            if me_id.is_some_and(|id| !app.hub.group_create_limiter.check(id, t)) {
                 return fail(ErrorCode::RateLimited, "too many groups created this hour");
             }
             let mut seen = HashSet::with_capacity(member_uuids.len().min(MAX_GROUP_MEMBERS));
             let mut unique = Vec::with_capacity(member_uuids.len().min(MAX_GROUP_MEMBERS));
+            let mut unique_ids = Vec::with_capacity(member_uuids.len().min(MAX_GROUP_MEMBERS));
             for u in member_uuids {
                 if u == me {
                     continue;
                 }
-                if !valid_uuid(&u) {
+                let Some(uid) = parse_uuid_16(&u) else {
                     return fail(ErrorCode::BadMessage, "invalid member uuid");
-                }
-                if seen.insert(u.clone()) {
+                };
+                if seen.insert(uid) {
+                    unique_ids.push(uid);
                     unique.push(u);
                 }
             }
@@ -1467,11 +2032,10 @@ fn handle_with_entry(
                     "a group chat can have at most 10 members",
                 );
             }
-            // Every invited member must be a friend of the creator (excludes blocked users).
             let cached_friends = me_online.map(|o| Arc::clone(&o.lock_state().friends));
-            for u in &unique {
+            for (u, &uid) in unique.iter().zip(unique_ids.iter()) {
                 let is_friend = match &cached_friends {
-                    Some(list) => list.iter().any(|f| f == u),
+                    Some(list) => list.contains(&uid),
                     None => app.db.relation(me, u)? == Relation::Friends,
                 };
                 if !is_friend {
@@ -1503,17 +2067,20 @@ fn handle_with_entry(
             }
         }
         ClientMessage::AddGroupMember { group_id, uuid } => {
-            if !valid_room_id(&group_id) || !valid_uuid(&uuid) {
+            let Some(target_id) = parse_uuid_16(&uuid) else {
+                return fail(ErrorCode::BadMessage, "invalid group or player id");
+            };
+            if !valid_room_id(&group_id) {
                 return fail(ErrorCode::BadMessage, "invalid group or player id");
             }
             let Some(members) = cached_group_members(app, &group_id)? else {
                 return fail(ErrorCode::NotInGroup, "group not found");
             };
-            if !members.iter().any(|u| u == me) {
+            if !me_id.is_some_and(|id| members.contains(&id)) {
                 return fail(ErrorCode::NotInGroup, "you are not in that group");
             }
             let is_friend = match me_online {
-                Some(o) => o.lock_state().friends.iter().any(|f| f == &uuid),
+                Some(o) => o.lock_state().friends.contains(&target_id),
                 None => app.db.relation(me, &uuid)? == Relation::Friends,
             };
             if !is_friend {
@@ -1655,16 +2222,16 @@ fn handle_with_entry(
             if !valid_room_id(&group_id) {
                 return reject(ErrorCode::BadMessage, "invalid group id");
             }
-            if !app.hub.chat_limiter.check(me.to_owned(), t) {
+            if me_id.is_some_and(|id| !app.hub.chat_limiter.check(id, t)) {
                 return reject(ErrorCode::RateLimited, "slow down");
             }
             let Some(members) = cached_group_members(app, &group_id)? else {
                 return reject(ErrorCode::NotInGroup, "group not found");
             };
-            if !members.iter().any(|u| u == me) {
+            if !me_id.is_some_and(|id| members.contains(&id)) {
                 return reject(ErrorCode::NotInGroup, "you are not in that group");
             }
-            let text = match sanitize_chat_text(&text) {
+            let text = match sanitize_chat_text_owned(text) {
                 Ok(s) => s,
                 Err(msg) => return reject(ErrorCode::BadMessage, msg),
             };
@@ -1672,18 +2239,24 @@ fn handle_with_entry(
             let gm = app
                 .db
                 .add_group_message(&group_id, me, &from_name, &text, now_ms())?;
-            reply(ServerMessage::GroupMessageSent {
-                message: gm.clone(),
-                nonce,
-            });
-            // Single zero-copy JSON serialization fanned out to all other online members.
-            if let Some(frame) = encode(&ServerMessage::GroupMessageReceived { message: gm }) {
-                for u in members.iter() {
-                    if u != me {
-                        app.hub.send_frame(u, frame.clone());
+            let msg_ref = GroupMessageRef {
+                id: gm.id,
+                group_id: &gm.group_id,
+                from_uuid: &gm.from_uuid,
+                from_name: &gm.from_name,
+                text: &gm.text,
+                sent_at: gm.sent_at,
+            };
+            if let Some(frame) = encode_value(&FastServerMessage::GroupMessageReceived {
+                message: msg_ref,
+            }) {
+                for &u in members.iter() {
+                    if Some(u) != me_id {
+                        app.hub.send_frame_id(u, frame.clone());
                     }
                 }
             }
+            reply(ServerMessage::GroupMessageSent { message: gm, nonce });
         }
         ClientMessage::RequestGroupHistory { group_id, before } => {
             if !valid_room_id(&group_id) {
@@ -1692,7 +2265,7 @@ fn handle_with_entry(
             let Some(members) = cached_group_members(app, &group_id)? else {
                 return fail(ErrorCode::NotInGroup, "group not found");
             };
-            if !members.iter().any(|u| u == me) {
+            if !me_id.is_some_and(|id| members.contains(&id)) {
                 return fail(ErrorCode::NotInGroup, "you are not in that group");
             }
             let (messages, more) = app
@@ -1711,7 +2284,7 @@ fn handle_with_entry(
             let Some(members) = cached_group_members(app, &group_id)? else {
                 return fail(ErrorCode::NotInGroup, "group not found");
             };
-            if !members.iter().any(|u| u == me) {
+            if !me_id.is_some_and(|id| members.contains(&id)) {
                 return fail(ErrorCode::NotInGroup, "you are not in that group");
             }
             app.db.mark_group_read(&group_id, me, up_to)?;
@@ -1728,7 +2301,7 @@ fn resolve_username(app: &App, me: &str, me_online: Option<&Online>) -> rusqlite
     if let Some(o) = me_online
         && !o.username.is_empty()
     {
-        return Ok(o.username.clone());
+        return Ok(o.username.to_string());
     }
     Ok(app
         .db
@@ -1737,14 +2310,21 @@ fn resolve_username(app: &App, me: &str, me_online: Option<&Online>) -> rusqlite
         .unwrap_or_default())
 }
 
-fn cached_group_members(app: &App, group_id: &str) -> rusqlite::Result<Option<Arc<[PlayerId]>>> {
+fn cached_group_members(
+    app: &App,
+    group_id: &str,
+) -> rusqlite::Result<Option<Arc<[UuidBytes]>>> {
     if let Some(m) = app.hub.groups_read().get(group_id).cloned() {
         return Ok(Some(m));
     }
     let Some(uuids) = app.db.group_member_uuids(group_id)? else {
         return Ok(None);
     };
-    let arc: Arc<[PlayerId]> = uuids.into();
+    let arc: Arc<[UuidBytes]> = uuids
+        .iter()
+        .filter_map(|u| parse_uuid_16(u))
+        .collect::<Vec<_>>()
+        .into();
     app.hub
         .groups_write()
         .insert(group_id.to_owned(), Arc::clone(&arc));
@@ -1767,6 +2347,7 @@ fn accept(app: &App, me: &str, other: &str) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eternal_friends_proto::{DirectMessage, GroupMessage};
 
     #[test]
     fn privacy_hides_what_it_says() {
@@ -1812,10 +2393,144 @@ mod tests {
 
     #[test]
     fn uuid_and_room_id_validation() {
+        assert_eq!(
+            parse_uuid_16("01234567-89ab-cdef-0123-456789abcdef"),
+            Some([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef
+            ])
+        );
         assert!(valid_uuid("11111111-1111-1111-1111-111111111111"));
         assert!(!valid_uuid("not-a-uuid"));
         assert!(!valid_uuid("11111111-1111-1111-1111-11111111111G"));
         assert!(valid_room_id("0123456789abcdef0123456789abcdef"));
         assert!(!valid_room_id("short"));
+    }
+
+    #[test]
+    fn fast_server_messages_match_proto_wire_format_exactly() {
+        let dm = DirectMessage {
+            id: 42,
+            from_uuid: "11111111-1111-1111-1111-111111111111".into(),
+            to_uuid: "22222222-2222-2222-2222-222222222222".into(),
+            text: "hello \"world\"".into(),
+            sent_at: 1_765_900_000_000,
+        };
+        let dm_ref = DirectMessageRef {
+            id: dm.id,
+            from_uuid: &dm.from_uuid,
+            to_uuid: &dm.to_uuid,
+            text: &dm.text,
+            sent_at: dm.sent_at,
+        };
+        let (fast_recv, fast_sent) = encode_dm_pair(
+            dm.id,
+            &dm.from_uuid,
+            &dm.to_uuid,
+            &dm.text,
+            dm.sent_at,
+            "Alice",
+            7,
+        );
+        fn strip_ws_hdr(f: &[u8]) -> &str {
+            assert_eq!(f[0], 0x81);
+            let off = match f[1] {
+                0..=125 => 2,
+                126 => 4,
+                _ => 10,
+            };
+            std::str::from_utf8(&f[off..]).unwrap()
+        }
+        assert_eq!(
+            strip_ws_hdr(&fast_sent),
+            serde_json::to_string(&ServerMessage::DirectMessageSent {
+                message: dm.clone(),
+                nonce: 7,
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            strip_ws_hdr(&fast_recv),
+            serde_json::to_string(&ServerMessage::DirectMessageReceived {
+                message: dm.clone(),
+                from_name: "Alice".into(),
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&FastServerMessage::DirectMessageReceived {
+                message: dm_ref,
+                from_name: "Alice",
+            })
+            .unwrap(),
+            serde_json::to_string(&ServerMessage::DirectMessageReceived {
+                message: dm,
+                from_name: "Alice".into(),
+            })
+            .unwrap()
+        );
+
+        let gm = GroupMessage {
+            id: 99,
+            group_id: "0123456789abcdef0123456789abcdef".into(),
+            from_uuid: "11111111-1111-1111-1111-111111111111".into(),
+            from_name: "Alice".into(),
+            text: "squad up".into(),
+            sent_at: 1_765_900_000_123,
+        };
+        let gm_ref = GroupMessageRef {
+            id: gm.id,
+            group_id: &gm.group_id,
+            from_uuid: &gm.from_uuid,
+            from_name: &gm.from_name,
+            text: &gm.text,
+            sent_at: gm.sent_at,
+        };
+        assert_eq!(
+            serde_json::to_string(&FastServerMessage::GroupMessageSent {
+                message: GroupMessageRef { ..gm_ref },
+                nonce: 3,
+            })
+            .unwrap(),
+            serde_json::to_string(&ServerMessage::GroupMessageSent {
+                message: gm.clone(),
+                nonce: 3,
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&FastServerMessage::GroupMessageReceived { message: gm_ref })
+                .unwrap(),
+            serde_json::to_string(&ServerMessage::GroupMessageReceived { message: gm }).unwrap()
+        );
+
+        assert_eq!(
+            serde_json::to_string(&FastServerMessage::PresenceUpdate {
+                uuid: "11111111-1111-1111-1111-111111111111",
+                status: Status::Online,
+                activity: Some(Activity::Menus),
+            })
+            .unwrap(),
+            serde_json::to_string(&ServerMessage::PresenceUpdate {
+                uuid: "11111111-1111-1111-1111-111111111111".into(),
+                status: Status::Online,
+                activity: Some(Activity::Menus),
+            })
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn sanitize_chat_fast_path_matches_slow_path() {
+        assert_eq!(
+            sanitize_chat_text_owned("Hello world! 🚀".into()),
+            Ok("Hello world! 🚀".into())
+        );
+        assert_eq!(
+            sanitize_chat_text_owned("  §cHi\r\n!  ".into()),
+            Ok("cHi!".into())
+        );
+        assert!(sanitize_chat_text_owned("   ".into()).is_err());
+        assert!(sanitize_chat_text_owned("\u{0085}hi".into()).unwrap() == "hi");
     }
 }

@@ -61,7 +61,7 @@ fn load_or_make_key(path: &Path) -> std::io::Result<SigningKey> {
         std::fs::create_dir_all(parent)?;
     }
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
