@@ -26,16 +26,17 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use eternal_friends_proto::{
-    Activity, ClientMessage, ErrorCode, Friend, INVITE_TTL_SECS, InviteTarget, MAX_FRIENDS,
-    MAX_REQUESTS_PER_HOUR, MAX_ROOM_GUESTS, PlayerId, Privacy, RelayRole, RelayTicket, RoomAccess,
-    RoomId, ServerMessage, Status, is_private_address, sign,
+    Activity, ClientMessage, DM_HISTORY_PAGE, ErrorCode, Friend, GROUP_HISTORY_PAGE, GroupId,
+    INVITE_TTL_SECS, InviteTarget, MAX_DM_CHARS, MAX_FRIENDS, MAX_GROUP_MEMBERS,
+    MAX_GROUP_NAME_CHARS, MAX_REQUESTS_PER_HOUR, MAX_ROOM_GUESTS, PlayerId, Privacy, RelayRole,
+    RelayTicket, RoomAccess, RoomId, ServerMessage, Status, is_private_address, sign,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Notify, mpsc, watch};
 
-use crate::db::{Relation, SnapshotLists};
+use crate::db::{AddMemberError, Relation, RemoveMemberResult, SnapshotLists};
 use crate::rate_limit::RateLimiter;
-use crate::{App, PeerAddr, now, random_hex};
+use crate::{App, PeerAddr, now, now_ms, random_hex};
 
 /// A text frame larger than this closes the connection.
 const MAX_MESSAGE: usize = 16 * 1024;
@@ -49,6 +50,10 @@ const OUTBOUND_CAPACITY: usize = 256;
 const WRITE_BATCH_MAX: usize = 32;
 /// Messages a player may send per 10 seconds.
 const MESSAGES_PER_10S: usize = 60;
+/// Chat messages (DM + group) a player may send per 10 seconds.
+pub const CHAT_MSGS_PER_10S: usize = 15;
+/// Group chats a player may create per hour.
+const GROUP_CREATES_PER_HOUR: usize = 10;
 /// Invites a player may send per minute.
 const INVITES_PER_MINUTE: usize = 10;
 /// Maximum tracked UUIDs in the friend-request rate limiter before pruning.
@@ -275,10 +280,14 @@ pub struct Hub {
     online: ShardedOnline,
     ip_tracker: IpTracker,
     rooms: RwLock<HashMap<RoomId, Room>>,
+    /// CoW group member rosters for zero-SQLite group chat authorization & fan-out.
+    groups: RwLock<HashMap<GroupId, Arc<[PlayerId]>>>,
     invites: Mutex<HashMap<String, Invite>>,
     next_conn: AtomicU64,
     next_relay: AtomicU64,
     friend_requests: RateLimiter<PlayerId>,
+    chat_limiter: RateLimiter<PlayerId>,
+    group_create_limiter: RateLimiter<PlayerId>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -289,10 +298,17 @@ impl Default for Hub {
             online: ShardedOnline::default(),
             ip_tracker: IpTracker::default(),
             rooms: RwLock::default(),
+            groups: RwLock::default(),
             invites: Mutex::default(),
             next_conn: AtomicU64::new(0),
             next_relay: AtomicU64::new(0),
             friend_requests: RateLimiter::new(MAX_REQUESTS_PER_HOUR, 3600, MAX_TRACKED_PLAYERS),
+            chat_limiter: RateLimiter::new(CHAT_MSGS_PER_10S, 10, MAX_TRACKED_PLAYERS),
+            group_create_limiter: RateLimiter::new(
+                GROUP_CREATES_PER_HOUR,
+                3600,
+                MAX_TRACKED_PLAYERS,
+            ),
             shutdown_tx,
         }
     }
@@ -322,6 +338,46 @@ fn sanitize_text(s: &str, max_chars: usize) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+/// Sanitizes a DM or group chat message: forbids control characters and Minecraft's `§`,
+/// trims whitespace, and enforces `1..=MAX_DM_CHARS`.
+fn sanitize_chat_text(raw: &str) -> Result<String, &'static str> {
+    if raw.len() > MAX_DM_CHARS * 4 + 64 {
+        return Err("message too long");
+    }
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() && c != '\u{00A7}')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err("empty message");
+    }
+    if trimmed.chars().count() > MAX_DM_CHARS {
+        return Err("message too long");
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Sanitizes a group chat name: forbids control characters and `§`, trims whitespace,
+/// and enforces `1..=MAX_GROUP_NAME_CHARS`.
+fn sanitize_group_name(raw: &str) -> Result<String, &'static str> {
+    if raw.len() > MAX_GROUP_NAME_CHARS * 4 + 32 {
+        return Err("group name too long");
+    }
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() && c != '\u{00A7}')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err("group name is empty");
+    }
+    if trimmed.chars().count() > MAX_GROUP_NAME_CHARS {
+        return Err("group name too long");
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Validates and trims a server address (`host` or `host:port`), rejecting control/whitespace.
@@ -387,6 +443,27 @@ impl Hub {
 
     fn rooms_write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<RoomId, Room>> {
         self.rooms.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn groups_read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<GroupId, Arc<[PlayerId]>>> {
+        self.groups.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn groups_write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<GroupId, Arc<[PlayerId]>>> {
+        self.groups.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cache_group_members(&self, group_id: &str, members: &[eternal_friends_proto::Player]) {
+        let uuids: Arc<[PlayerId]> = members
+            .iter()
+            .map(|p| p.uuid.clone())
+            .collect::<Vec<_>>()
+            .into();
+        self.groups_write().insert(group_id.to_owned(), uuids);
+    }
+
+    fn evict_group(&self, group_id: &str) {
+        self.groups_write().remove(group_id);
     }
 
     fn invites_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Invite>> {
@@ -477,6 +554,7 @@ impl Hub {
         let _ = self.shutdown_tx.send(true);
         self.online.clear();
         self.rooms_write().clear();
+        self.groups_write().clear();
     }
 }
 
@@ -1119,8 +1197,398 @@ fn handle_with_entry(
                 ticket,
             });
         }
+        ClientMessage::SendDirectMessage {
+            to_uuid,
+            text,
+            nonce,
+        } => {
+            let reject = |code: ErrorCode, msg: &str| -> rusqlite::Result<()> {
+                reply(ServerMessage::DirectMessageRejected {
+                    nonce,
+                    code,
+                    message: msg.to_owned(),
+                });
+                Ok(())
+            };
+            if !valid_uuid(&to_uuid) || to_uuid == me {
+                return reject(ErrorCode::BadMessage, "invalid recipient");
+            }
+            if !app.hub.chat_limiter.check(me.to_owned(), t) {
+                return reject(ErrorCode::RateLimited, "slow down");
+            }
+            let is_friend = match me_online {
+                Some(o) => o.lock_state().friends.iter().any(|u| u == &to_uuid),
+                None => app.db.relation(me, &to_uuid)? == Relation::Friends,
+            };
+            if !is_friend {
+                let code = match app.db.relation(me, &to_uuid)? {
+                    Relation::Blocking => ErrorCode::Blocked,
+                    _ => ErrorCode::NotFriends,
+                };
+                let msg = if code == ErrorCode::Blocked {
+                    "unblock them first"
+                } else {
+                    "only friends can be messaged"
+                };
+                return reject(code, msg);
+            }
+            let text = match sanitize_chat_text(&text) {
+                Ok(s) => s,
+                Err(msg) => return reject(ErrorCode::BadMessage, msg),
+            };
+            let from_name = resolve_username(app, me, me_online)?;
+            let dm = app.db.add_direct_message(me, &to_uuid, &text, now_ms())?;
+            reply(ServerMessage::DirectMessageSent {
+                message: dm.clone(),
+                nonce,
+            });
+            app.hub.send(
+                &to_uuid,
+                ServerMessage::DirectMessageReceived {
+                    message: dm,
+                    from_name,
+                },
+            );
+        }
+        ClientMessage::RequestDirectHistory { with_uuid, before } => {
+            if !valid_uuid(&with_uuid) || with_uuid == me {
+                return fail(ErrorCode::BadMessage, "invalid uuid");
+            }
+            let is_friend = match me_online {
+                Some(o) => o.lock_state().friends.iter().any(|u| u == &with_uuid),
+                None => app.db.relation(me, &with_uuid)? == Relation::Friends,
+            };
+            if !is_friend {
+                return fail(ErrorCode::NotFriends, "only friends' history is available");
+            }
+            let (messages, more) = app
+                .db
+                .direct_history(me, &with_uuid, before, DM_HISTORY_PAGE)?;
+            reply(ServerMessage::DirectHistory {
+                with_uuid,
+                messages,
+                more,
+            });
+        }
+        ClientMessage::MarkDirectRead { with_uuid, up_to } => {
+            if !valid_uuid(&with_uuid) || with_uuid == me {
+                return fail(ErrorCode::BadMessage, "invalid uuid");
+            }
+            app.db.mark_direct_read(me, &with_uuid, up_to)?;
+        }
+        ClientMessage::RequestUnreadCounts => {
+            let unread = app.db.direct_unread_counts(me)?;
+            reply(ServerMessage::UnreadCounts { unread });
+        }
+        ClientMessage::CreateGroup { name, member_uuids } => {
+            let name = match sanitize_group_name(&name) {
+                Ok(n) => n,
+                Err(msg) => return fail(ErrorCode::BadMessage, msg),
+            };
+            if !app.hub.group_create_limiter.check(me.to_owned(), t) {
+                return fail(ErrorCode::RateLimited, "too many groups created this hour");
+            }
+            let mut seen = HashSet::with_capacity(member_uuids.len().min(MAX_GROUP_MEMBERS));
+            let mut unique = Vec::with_capacity(member_uuids.len().min(MAX_GROUP_MEMBERS));
+            for u in member_uuids {
+                if u == me {
+                    continue;
+                }
+                if !valid_uuid(&u) {
+                    return fail(ErrorCode::BadMessage, "invalid member uuid");
+                }
+                if seen.insert(u.clone()) {
+                    unique.push(u);
+                }
+            }
+            if 1 + unique.len() > MAX_GROUP_MEMBERS {
+                return fail(
+                    ErrorCode::GroupFull,
+                    "a group chat can have at most 10 members",
+                );
+            }
+            // Every invited member must be a friend of the creator (excludes blocked users).
+            let cached_friends = me_online.map(|o| Arc::clone(&o.lock_state().friends));
+            for u in &unique {
+                let is_friend = match &cached_friends {
+                    Some(list) => list.iter().any(|f| f == u),
+                    None => app.db.relation(me, u)? == Relation::Friends,
+                };
+                if !is_friend {
+                    return fail(
+                        ErrorCode::NotFriends,
+                        "only friends can be added to a group",
+                    );
+                }
+            }
+            let group_id = random_hex(16);
+            match app.db.create_group(&group_id, &name, me, &unique, now_ms())? {
+                Ok(group) => {
+                    app.hub.cache_group_members(&group.id, &group.members);
+                    let recipients: Vec<PlayerId> =
+                        group.members.iter().map(|p| p.uuid.clone()).collect();
+                    app.hub
+                        .broadcast_to(&recipients, &ServerMessage::GroupUpdated { group });
+                }
+                Err(AddMemberError::GroupFull) => {
+                    return fail(
+                        ErrorCode::GroupFull,
+                        "a group chat can have at most 10 members",
+                    );
+                }
+                Err(AddMemberError::TooManyGroups) => {
+                    return fail(ErrorCode::TooManyGroups, "too many groups");
+                }
+                Err(_) => return fail(ErrorCode::Internal, "could not create group"),
+            }
+        }
+        ClientMessage::AddGroupMember { group_id, uuid } => {
+            if !valid_room_id(&group_id) || !valid_uuid(&uuid) {
+                return fail(ErrorCode::BadMessage, "invalid group or player id");
+            }
+            let Some(members) = cached_group_members(app, &group_id)? else {
+                return fail(ErrorCode::NotInGroup, "group not found");
+            };
+            if !members.iter().any(|u| u == me) {
+                return fail(ErrorCode::NotInGroup, "you are not in that group");
+            }
+            let is_friend = match me_online {
+                Some(o) => o.lock_state().friends.iter().any(|f| f == &uuid),
+                None => app.db.relation(me, &uuid)? == Relation::Friends,
+            };
+            if !is_friend {
+                return fail(
+                    ErrorCode::NotFriends,
+                    "only friends can be added to a group",
+                );
+            }
+            match app.db.add_group_member(&group_id, &uuid, now_ms())? {
+                Ok(group) => {
+                    app.hub.cache_group_members(&group.id, &group.members);
+                    let recipients: Vec<PlayerId> =
+                        group.members.iter().map(|p| p.uuid.clone()).collect();
+                    app.hub
+                        .broadcast_to(&recipients, &ServerMessage::GroupUpdated { group });
+                }
+                Err(AddMemberError::GroupFull) => {
+                    return fail(
+                        ErrorCode::GroupFull,
+                        "a group chat can have at most 10 members",
+                    );
+                }
+                Err(AddMemberError::TooManyGroups) => {
+                    return fail(ErrorCode::TooManyGroups, "they are in too many groups");
+                }
+                Err(AddMemberError::AlreadyMember) => {
+                    if let Some(group) = app.db.group_info(&group_id)? {
+                        reply(ServerMessage::GroupUpdated { group });
+                    }
+                }
+                Err(AddMemberError::NotFound) => {
+                    return fail(ErrorCode::NotInGroup, "group not found");
+                }
+            }
+        }
+        ClientMessage::LeaveGroup { group_id } => {
+            if !valid_room_id(&group_id) {
+                return fail(ErrorCode::BadMessage, "invalid group id");
+            }
+            match app.db.remove_group_member(&group_id, me)? {
+                RemoveMemberResult::NotMember => {
+                    return fail(ErrorCode::NotInGroup, "you are not in that group");
+                }
+                RemoveMemberResult::Dissolved => {
+                    app.hub.evict_group(&group_id);
+                    reply(ServerMessage::GroupRemoved { group_id });
+                }
+                RemoveMemberResult::Updated(group) => {
+                    app.hub.cache_group_members(&group.id, &group.members);
+                    reply(ServerMessage::GroupRemoved { group_id });
+                    let recipients: Vec<PlayerId> =
+                        group.members.iter().map(|p| p.uuid.clone()).collect();
+                    app.hub
+                        .broadcast_to(&recipients, &ServerMessage::GroupUpdated { group });
+                }
+            }
+        }
+        ClientMessage::KickGroupMember { group_id, uuid } => {
+            if !valid_room_id(&group_id) || !valid_uuid(&uuid) || uuid == me {
+                return fail(ErrorCode::BadMessage, "invalid group or player id");
+            }
+            let Some(info) = app.db.group_info(&group_id)? else {
+                return fail(ErrorCode::NotInGroup, "group not found");
+            };
+            if info.owner_uuid != me {
+                return fail(
+                    ErrorCode::Unavailable,
+                    "only the group owner can remove members",
+                );
+            }
+            match app.db.remove_group_member(&group_id, &uuid)? {
+                RemoveMemberResult::NotMember => {
+                    return fail(ErrorCode::UnknownPlayer, "player is not in that group");
+                }
+                RemoveMemberResult::Dissolved => {
+                    app.hub.evict_group(&group_id);
+                    app.hub.send(
+                        &uuid,
+                        ServerMessage::GroupRemoved {
+                            group_id: group_id.clone(),
+                        },
+                    );
+                    reply(ServerMessage::GroupRemoved { group_id });
+                }
+                RemoveMemberResult::Updated(group) => {
+                    app.hub.cache_group_members(&group.id, &group.members);
+                    app.hub.send(&uuid, ServerMessage::GroupRemoved { group_id });
+                    let recipients: Vec<PlayerId> =
+                        group.members.iter().map(|p| p.uuid.clone()).collect();
+                    app.hub
+                        .broadcast_to(&recipients, &ServerMessage::GroupUpdated { group });
+                }
+            }
+        }
+        ClientMessage::RenameGroup { group_id, name } => {
+            if !valid_room_id(&group_id) {
+                return fail(ErrorCode::BadMessage, "invalid group id");
+            }
+            let name = match sanitize_group_name(&name) {
+                Ok(n) => n,
+                Err(msg) => return fail(ErrorCode::BadMessage, msg),
+            };
+            match app.db.rename_group(&group_id, me, &name)? {
+                Some(group) => {
+                    let recipients: Vec<PlayerId> =
+                        group.members.iter().map(|p| p.uuid.clone()).collect();
+                    app.hub
+                        .broadcast_to(&recipients, &ServerMessage::GroupUpdated { group });
+                }
+                None => {
+                    return fail(
+                        ErrorCode::Unavailable,
+                        "only the group owner can rename the group",
+                    );
+                }
+            }
+        }
+        ClientMessage::RequestGroups => {
+            let groups = app.db.player_groups(me)?;
+            for g in &groups {
+                app.hub.cache_group_members(&g.id, &g.members);
+            }
+            reply(ServerMessage::GroupList { groups });
+        }
+        ClientMessage::SendGroupMessage {
+            group_id,
+            text,
+            nonce,
+        } => {
+            let reject = |code: ErrorCode, msg: &str| -> rusqlite::Result<()> {
+                reply(ServerMessage::GroupMessageRejected {
+                    group_id: group_id.clone(),
+                    nonce,
+                    code,
+                    message: msg.to_owned(),
+                });
+                Ok(())
+            };
+            if !valid_room_id(&group_id) {
+                return reject(ErrorCode::BadMessage, "invalid group id");
+            }
+            if !app.hub.chat_limiter.check(me.to_owned(), t) {
+                return reject(ErrorCode::RateLimited, "slow down");
+            }
+            let Some(members) = cached_group_members(app, &group_id)? else {
+                return reject(ErrorCode::NotInGroup, "group not found");
+            };
+            if !members.iter().any(|u| u == me) {
+                return reject(ErrorCode::NotInGroup, "you are not in that group");
+            }
+            let text = match sanitize_chat_text(&text) {
+                Ok(s) => s,
+                Err(msg) => return reject(ErrorCode::BadMessage, msg),
+            };
+            let from_name = resolve_username(app, me, me_online)?;
+            let gm = app
+                .db
+                .add_group_message(&group_id, me, &from_name, &text, now_ms())?;
+            reply(ServerMessage::GroupMessageSent {
+                message: gm.clone(),
+                nonce,
+            });
+            // Single zero-copy JSON serialization fanned out to all other online members.
+            if let Some(frame) = encode(&ServerMessage::GroupMessageReceived { message: gm }) {
+                for u in members.iter() {
+                    if u != me {
+                        app.hub.send_frame(u, frame.clone());
+                    }
+                }
+            }
+        }
+        ClientMessage::RequestGroupHistory { group_id, before } => {
+            if !valid_room_id(&group_id) {
+                return fail(ErrorCode::BadMessage, "invalid group id");
+            }
+            let Some(members) = cached_group_members(app, &group_id)? else {
+                return fail(ErrorCode::NotInGroup, "group not found");
+            };
+            if !members.iter().any(|u| u == me) {
+                return fail(ErrorCode::NotInGroup, "you are not in that group");
+            }
+            let (messages, more) = app
+                .db
+                .group_history(&group_id, before, GROUP_HISTORY_PAGE)?;
+            reply(ServerMessage::GroupHistory {
+                group_id,
+                messages,
+                more,
+            });
+        }
+        ClientMessage::MarkGroupRead { group_id, up_to } => {
+            if !valid_room_id(&group_id) {
+                return fail(ErrorCode::BadMessage, "invalid group id");
+            }
+            let Some(members) = cached_group_members(app, &group_id)? else {
+                return fail(ErrorCode::NotInGroup, "group not found");
+            };
+            if !members.iter().any(|u| u == me) {
+                return fail(ErrorCode::NotInGroup, "you are not in that group");
+            }
+            app.db.mark_group_read(&group_id, me, up_to)?;
+        }
+        ClientMessage::RequestGroupUnreadCounts => {
+            let unread = app.db.group_unread_counts(me)?;
+            reply(ServerMessage::GroupUnreadCounts { unread });
+        }
     }
     Ok(())
+}
+
+fn resolve_username(app: &App, me: &str, me_online: Option<&Online>) -> rusqlite::Result<String> {
+    if let Some(o) = me_online
+        && !o.username.is_empty()
+    {
+        return Ok(o.username.clone());
+    }
+    Ok(app
+        .db
+        .player(me)?
+        .map(|p| p.username)
+        .unwrap_or_default())
+}
+
+fn cached_group_members(app: &App, group_id: &str) -> rusqlite::Result<Option<Arc<[PlayerId]>>> {
+    if let Some(m) = app.hub.groups_read().get(group_id).cloned() {
+        return Ok(Some(m));
+    }
+    let Some(uuids) = app.db.group_member_uuids(group_id)? else {
+        return Ok(None);
+    };
+    let arc: Arc<[PlayerId]> = uuids.into();
+    app.hub
+        .groups_write()
+        .insert(group_id.to_owned(), Arc::clone(&arc));
+    Ok(Some(arc))
 }
 
 fn accept(app: &App, me: &str, other: &str) -> rusqlite::Result<()> {

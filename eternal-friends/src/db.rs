@@ -13,7 +13,10 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use eternal_friends_proto::{Player, PlayerId, Privacy};
+use eternal_friends_proto::{
+    DirectMessage, GroupInfo, GroupMessage, GroupUnreadCount, MAX_GROUP_MEMBERS,
+    MAX_GROUPS_PER_PLAYER, Player, PlayerId, Privacy, UnreadCount,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 const READER_POOL_SIZE: usize = 4;
@@ -73,7 +76,69 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires_at);
+CREATE TABLE IF NOT EXISTS direct_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conv_a TEXT NOT NULL,
+    conv_b TEXT NOT NULL,
+    from_uuid TEXT NOT NULL,
+    to_uuid TEXT NOT NULL,
+    text TEXT NOT NULL,
+    sent_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dm_conv_id ON direct_messages (conv_a, conv_b, id DESC);
+CREATE INDEX IF NOT EXISTS dm_unread ON direct_messages (to_uuid, from_uuid, id);
+CREATE TABLE IF NOT EXISTS direct_reads (
+    reader TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    last_read_id INTEGER NOT NULL,
+    PRIMARY KEY (reader, peer)
+);
+CREATE TABLE IF NOT EXISTS groups (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    owner_uuid TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_members (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    uuid TEXT NOT NULL,
+    joined_at INTEGER NOT NULL,
+    PRIMARY KEY (group_id, uuid)
+);
+CREATE INDEX IF NOT EXISTS group_members_uuid ON group_members (uuid);
+CREATE TABLE IF NOT EXISTS group_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    from_uuid TEXT NOT NULL,
+    from_name TEXT NOT NULL,
+    text TEXT NOT NULL,
+    sent_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS group_messages_gid_id ON group_messages (group_id, id DESC);
+CREATE TABLE IF NOT EXISTS group_reads (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    reader TEXT NOT NULL,
+    last_read_id INTEGER NOT NULL,
+    PRIMARY KEY (group_id, reader)
+);
 ";
+
+/// Reasons adding a member to a group chat can fail atomically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddMemberError {
+    NotFound,
+    GroupFull,
+    TooManyGroups,
+    AlreadyMember,
+}
+
+/// Outcome of leaving or being kicked from a group chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveMemberResult {
+    NotMember,
+    Dissolved,
+    Updated(GroupInfo),
+}
 
 /// All persisted lists needed to build a `Snapshot`, loaded under one lock.
 pub struct SnapshotLists {
@@ -485,6 +550,510 @@ impl Db {
         let c = self.write();
         let mut st = c.prepare_cached("DELETE FROM sessions WHERE expires_at <= ?1")?;
         st.execute(params![now as i64])
+    }
+
+    // ----------------------------- Direct Messages
+
+    pub fn add_direct_message(
+        &self,
+        from_uuid: &str,
+        to_uuid: &str,
+        text: &str,
+        sent_at: u64,
+    ) -> rusqlite::Result<DirectMessage> {
+        let (conv_a, conv_b) = pair(from_uuid, to_uuid);
+        let c = self.write();
+        let mut st = c.prepare_cached(
+            "INSERT INTO direct_messages (conv_a, conv_b, from_uuid, to_uuid, text, sent_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        st.execute(params![conv_a, conv_b, from_uuid, to_uuid, text, sent_at as i64])?;
+        let id = c.last_insert_rowid() as u64;
+        Ok(DirectMessage {
+            id,
+            from_uuid: from_uuid.to_owned(),
+            to_uuid: to_uuid.to_owned(),
+            text: text.to_owned(),
+            sent_at,
+        })
+    }
+
+    /// Returns a page of direct messages between `me` and `with`, ordered oldest-first,
+    /// along with `more` indicating whether older messages remain.
+    pub fn direct_history(
+        &self,
+        me: &str,
+        with: &str,
+        before: Option<u64>,
+        limit: usize,
+    ) -> rusqlite::Result<(Vec<DirectMessage>, bool)> {
+        let (conv_a, conv_b) = pair(me, with);
+        let fetch = (limit + 1) as i64;
+        let c = self.read();
+        let mut messages: Vec<DirectMessage> = match before {
+            Some(cursor) => {
+                let mut st = c.prepare_cached(
+                    "SELECT id, from_uuid, to_uuid, text, sent_at
+                     FROM direct_messages
+                     WHERE conv_a = ?1 AND conv_b = ?2 AND id < ?3
+                     ORDER BY id DESC LIMIT ?4",
+                )?;
+                let rows = st.query_map(params![conv_a, conv_b, cursor as i64, fetch], |r| {
+                    Ok(DirectMessage {
+                        id: r.get::<_, i64>(0)? as u64,
+                        from_uuid: r.get(1)?,
+                        to_uuid: r.get(2)?,
+                        text: r.get(3)?,
+                        sent_at: r.get::<_, i64>(4)? as u64,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            None => {
+                let mut st = c.prepare_cached(
+                    "SELECT id, from_uuid, to_uuid, text, sent_at
+                     FROM direct_messages
+                     WHERE conv_a = ?1 AND conv_b = ?2
+                     ORDER BY id DESC LIMIT ?3",
+                )?;
+                let rows = st.query_map(params![conv_a, conv_b, fetch], |r| {
+                    Ok(DirectMessage {
+                        id: r.get::<_, i64>(0)? as u64,
+                        from_uuid: r.get(1)?,
+                        to_uuid: r.get(2)?,
+                        text: r.get(3)?,
+                        sent_at: r.get::<_, i64>(4)? as u64,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+        };
+        let more = messages.len() > limit;
+        if more {
+            messages.truncate(limit);
+        }
+        messages.reverse();
+        Ok((messages, more))
+    }
+
+    pub fn mark_direct_read(&self, reader: &str, peer: &str, up_to: u64) -> rusqlite::Result<()> {
+        let c = self.write();
+        let mut st = c.prepare_cached(
+            "INSERT INTO direct_reads (reader, peer, last_read_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT (reader, peer) DO UPDATE SET last_read_id = MAX(last_read_id, excluded.last_read_id)",
+        )?;
+        st.execute(params![reader, peer, up_to as i64])?;
+        Ok(())
+    }
+
+    pub fn direct_unread_counts(&self, me: &str) -> rusqlite::Result<Vec<UnreadCount>> {
+        let c = self.read();
+        let mut st = c.prepare_cached(
+            "SELECT dm.from_uuid, COUNT(*)
+             FROM direct_messages dm
+             LEFT JOIN direct_reads dr ON dr.reader = ?1 AND dr.peer = dm.from_uuid
+             WHERE dm.to_uuid = ?1
+               AND dm.id > COALESCE(dr.last_read_id, 0)
+               AND NOT EXISTS (
+                   SELECT 1 FROM blocks b WHERE b.blocker = ?1 AND b.blocked = dm.from_uuid
+               )
+             GROUP BY dm.from_uuid",
+        )?;
+        let rows = st.query_map(params![me], |r| {
+            Ok(UnreadCount {
+                from_uuid: r.get(0)?,
+                count: r.get::<_, i64>(1)? as u32,
+            })
+        })?;
+        rows.collect()
+    }
+
+    // ----------------------------- Group Chats (max 10 members)
+
+    fn load_group_info_with(c: &Connection, group_id: &str) -> rusqlite::Result<Option<GroupInfo>> {
+        let meta = {
+            let mut st = c.prepare_cached(
+                "SELECT id, name, owner_uuid, created_at FROM groups WHERE id = ?1",
+            )?;
+            st.query_row(params![group_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? as u64,
+                ))
+            })
+            .optional()?
+        };
+        let Some((id, name, owner_uuid, created_at)) = meta else {
+            return Ok(None);
+        };
+        let mut st = c.prepare_cached(
+            "SELECT gm.uuid, COALESCE(p.username, '')
+             FROM group_members gm
+             LEFT JOIN players p ON p.uuid = gm.uuid
+             WHERE gm.group_id = ?1
+             ORDER BY gm.joined_at ASC, gm.uuid ASC",
+        )?;
+        let members = st
+            .query_map(params![group_id], |r| {
+                Ok(Player {
+                    uuid: r.get(0)?,
+                    username: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(GroupInfo {
+            id,
+            name,
+            owner_uuid,
+            members,
+            created_at,
+        }))
+    }
+
+    pub fn group_info(&self, group_id: &str) -> rusqlite::Result<Option<GroupInfo>> {
+        let c = self.read();
+        Self::load_group_info_with(&c, group_id)
+    }
+
+    pub fn group_member_uuids(&self, group_id: &str) -> rusqlite::Result<Option<Vec<PlayerId>>> {
+        let c = self.read();
+        let exists = {
+            let mut st = c.prepare_cached("SELECT 1 FROM groups WHERE id = ?1")?;
+            st.query_row(params![group_id], |_| Ok(()))
+                .optional()?
+                .is_some()
+        };
+        if !exists {
+            return Ok(None);
+        }
+        let mut st = c.prepare_cached(
+            "SELECT uuid FROM group_members WHERE group_id = ?1 ORDER BY joined_at ASC, uuid ASC",
+        )?;
+        let rows = st.query_map(params![group_id], |r| r.get(0))?;
+        Ok(Some(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+    }
+
+    pub fn player_groups(&self, uuid: &str) -> rusqlite::Result<Vec<GroupInfo>> {
+        let c = self.read();
+        let ids: Vec<String> = {
+            let mut st = c.prepare_cached(
+                "SELECT g.id FROM groups g
+                 JOIN group_members gm ON gm.group_id = g.id
+                 WHERE gm.uuid = ?1
+                 ORDER BY g.created_at DESC",
+            )?;
+            st.query_map(params![uuid], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(info) = Self::load_group_info_with(&c, &id)? {
+                out.push(info);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn player_group_count(&self, uuid: &str) -> rusqlite::Result<usize> {
+        let c = self.read();
+        let mut st = c.prepare_cached("SELECT COUNT(*) FROM group_members WHERE uuid = ?1")?;
+        let n: i64 = st.query_row(params![uuid], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    /// Creates a group chat atomically, enforcing [`MAX_GROUP_MEMBERS`] (10)
+    /// and [`MAX_GROUPS_PER_PLAYER`] (20) for every member.
+    pub fn create_group(
+        &self,
+        id: &str,
+        name: &str,
+        owner_uuid: &str,
+        other_members: &[PlayerId],
+        now_ms: u64,
+    ) -> rusqlite::Result<Result<GroupInfo, AddMemberError>> {
+        if 1 + other_members.len() > MAX_GROUP_MEMBERS {
+            return Ok(Err(AddMemberError::GroupFull));
+        }
+        let mut c = self.write();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for u in std::iter::once(owner_uuid).chain(other_members.iter().map(String::as_str)) {
+            let cnt: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM group_members WHERE uuid = ?1",
+                params![u],
+                |r| r.get(0),
+            )?;
+            if cnt as usize >= MAX_GROUPS_PER_PLAYER {
+                return Ok(Err(AddMemberError::TooManyGroups));
+            }
+        }
+        tx.execute(
+            "INSERT INTO groups (id, name, owner_uuid, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, owner_uuid, now_ms as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO group_members (group_id, uuid, joined_at) VALUES (?1, ?2, ?3)",
+            params![id, owner_uuid, now_ms as i64],
+        )?;
+        for u in other_members {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_members (group_id, uuid, joined_at) VALUES (?1, ?2, ?3)",
+                params![id, u, now_ms as i64],
+            )?;
+        }
+        let info = Self::load_group_info_with(&tx, id)?.expect("just-created group exists");
+        tx.commit()?;
+        Ok(Ok(info))
+    }
+
+    /// Atomically adds a member to a group, strictly capping at [`MAX_GROUP_MEMBERS`] (10).
+    pub fn add_group_member(
+        &self,
+        group_id: &str,
+        uuid: &str,
+        now_ms: u64,
+    ) -> rusqlite::Result<Result<GroupInfo, AddMemberError>> {
+        let mut c = self.write();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists = tx
+            .query_row("SELECT 1 FROM groups WHERE id = ?1", params![group_id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !exists {
+            return Ok(Err(AddMemberError::NotFound));
+        }
+        let already = tx
+            .query_row(
+                "SELECT 1 FROM group_members WHERE group_id = ?1 AND uuid = ?2",
+                params![group_id, uuid],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if already {
+            return Ok(Err(AddMemberError::AlreadyMember));
+        }
+        let member_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM group_members WHERE group_id = ?1",
+            params![group_id],
+            |r| r.get(0),
+        )?;
+        if member_count as usize >= MAX_GROUP_MEMBERS {
+            return Ok(Err(AddMemberError::GroupFull));
+        }
+        let user_groups: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM group_members WHERE uuid = ?1",
+            params![uuid],
+            |r| r.get(0),
+        )?;
+        if user_groups as usize >= MAX_GROUPS_PER_PLAYER {
+            return Ok(Err(AddMemberError::TooManyGroups));
+        }
+        let prev_max: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(joined_at), 0) FROM group_members WHERE group_id = ?1",
+            params![group_id],
+            |r| r.get(0),
+        )?;
+        let joined_at = (now_ms as i64).max(prev_max + 1);
+        tx.execute(
+            "INSERT INTO group_members (group_id, uuid, joined_at) VALUES (?1, ?2, ?3)",
+            params![group_id, uuid, joined_at],
+        )?;
+        let info = Self::load_group_info_with(&tx, group_id)?.expect("group exists");
+        tx.commit()?;
+        Ok(Ok(info))
+    }
+
+    /// Removes `uuid` from `group_id`, transferring ownership if needed or dissolving
+    /// the group (cascading its messages & reads) if it becomes empty.
+    pub fn remove_group_member(
+        &self,
+        group_id: &str,
+        uuid: &str,
+    ) -> rusqlite::Result<RemoveMemberResult> {
+        let mut c = self.write();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_uuid FROM groups WHERE id = ?1",
+                params![group_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner) = owner else {
+            return Ok(RemoveMemberResult::NotMember);
+        };
+        let removed = tx.execute(
+            "DELETE FROM group_members WHERE group_id = ?1 AND uuid = ?2",
+            params![group_id, uuid],
+        )?;
+        if removed == 0 {
+            return Ok(RemoveMemberResult::NotMember);
+        }
+        tx.execute(
+            "DELETE FROM group_reads WHERE group_id = ?1 AND reader = ?2",
+            params![group_id, uuid],
+        )?;
+        let next_owner: Option<String> = tx
+            .query_row(
+                "SELECT uuid FROM group_members WHERE group_id = ?1
+                 ORDER BY joined_at ASC, uuid ASC LIMIT 1",
+                params![group_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(next_owner) = next_owner else {
+            tx.execute("DELETE FROM groups WHERE id = ?1", params![group_id])?;
+            tx.commit()?;
+            return Ok(RemoveMemberResult::Dissolved);
+        };
+        if owner == uuid {
+            tx.execute(
+                "UPDATE groups SET owner_uuid = ?2 WHERE id = ?1",
+                params![group_id, next_owner],
+            )?;
+        }
+        let info = Self::load_group_info_with(&tx, group_id)?.expect("group still exists");
+        tx.commit()?;
+        Ok(RemoveMemberResult::Updated(info))
+    }
+
+    pub fn rename_group(
+        &self,
+        group_id: &str,
+        owner_uuid: &str,
+        name: &str,
+    ) -> rusqlite::Result<Option<GroupInfo>> {
+        let mut c = self.write();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE groups SET name = ?2 WHERE id = ?1 AND owner_uuid = ?3",
+            params![group_id, name, owner_uuid],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        let info = Self::load_group_info_with(&tx, group_id)?;
+        tx.commit()?;
+        Ok(info)
+    }
+
+    pub fn add_group_message(
+        &self,
+        group_id: &str,
+        from_uuid: &str,
+        from_name: &str,
+        text: &str,
+        sent_at: u64,
+    ) -> rusqlite::Result<GroupMessage> {
+        let c = self.write();
+        let mut st = c.prepare_cached(
+            "INSERT INTO group_messages (group_id, from_uuid, from_name, text, sent_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        st.execute(params![group_id, from_uuid, from_name, text, sent_at as i64])?;
+        let id = c.last_insert_rowid() as u64;
+        Ok(GroupMessage {
+            id,
+            group_id: group_id.to_owned(),
+            from_uuid: from_uuid.to_owned(),
+            from_name: from_name.to_owned(),
+            text: text.to_owned(),
+            sent_at,
+        })
+    }
+
+    /// Returns a page of group chat messages, oldest first, plus `more`.
+    pub fn group_history(
+        &self,
+        group_id: &str,
+        before: Option<u64>,
+        limit: usize,
+    ) -> rusqlite::Result<(Vec<GroupMessage>, bool)> {
+        let fetch = (limit + 1) as i64;
+        let c = self.read();
+        let mut messages: Vec<GroupMessage> = match before {
+            Some(cursor) => {
+                let mut st = c.prepare_cached(
+                    "SELECT id, group_id, from_uuid, from_name, text, sent_at
+                     FROM group_messages
+                     WHERE group_id = ?1 AND id < ?2
+                     ORDER BY id DESC LIMIT ?3",
+                )?;
+                let rows = st.query_map(params![group_id, cursor as i64, fetch], |r| {
+                    Ok(GroupMessage {
+                        id: r.get::<_, i64>(0)? as u64,
+                        group_id: r.get(1)?,
+                        from_uuid: r.get(2)?,
+                        from_name: r.get(3)?,
+                        text: r.get(4)?,
+                        sent_at: r.get::<_, i64>(5)? as u64,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            None => {
+                let mut st = c.prepare_cached(
+                    "SELECT id, group_id, from_uuid, from_name, text, sent_at
+                     FROM group_messages
+                     WHERE group_id = ?1
+                     ORDER BY id DESC LIMIT ?2",
+                )?;
+                let rows = st.query_map(params![group_id, fetch], |r| {
+                    Ok(GroupMessage {
+                        id: r.get::<_, i64>(0)? as u64,
+                        group_id: r.get(1)?,
+                        from_uuid: r.get(2)?,
+                        from_name: r.get(3)?,
+                        text: r.get(4)?,
+                        sent_at: r.get::<_, i64>(5)? as u64,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+        };
+        let more = messages.len() > limit;
+        if more {
+            messages.truncate(limit);
+        }
+        messages.reverse();
+        Ok((messages, more))
+    }
+
+    pub fn mark_group_read(
+        &self,
+        group_id: &str,
+        reader: &str,
+        up_to: u64,
+    ) -> rusqlite::Result<()> {
+        let c = self.write();
+        let mut st = c.prepare_cached(
+            "INSERT INTO group_reads (group_id, reader, last_read_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT (group_id, reader) DO UPDATE SET last_read_id = MAX(last_read_id, excluded.last_read_id)",
+        )?;
+        st.execute(params![group_id, reader, up_to as i64])?;
+        Ok(())
+    }
+
+    pub fn group_unread_counts(&self, me: &str) -> rusqlite::Result<Vec<GroupUnreadCount>> {
+        let c = self.read();
+        let mut st = c.prepare_cached(
+            "SELECT gm.group_id, COUNT(*)
+             FROM group_messages gm
+             JOIN group_members mem ON mem.group_id = gm.group_id AND mem.uuid = ?1
+             LEFT JOIN group_reads gr ON gr.group_id = gm.group_id AND gr.reader = ?1
+             WHERE gm.from_uuid != ?1
+               AND gm.id > COALESCE(gr.last_read_id, 0)
+             GROUP BY gm.group_id",
+        )?;
+        let rows = st.query_map(params![me], |r| {
+            Ok(GroupUnreadCount {
+                group_id: r.get(0)?,
+                count: r.get::<_, i64>(1)? as u32,
+            })
+        })?;
+        rows.collect()
     }
 }
 

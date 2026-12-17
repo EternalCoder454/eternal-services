@@ -313,6 +313,111 @@ async fn bench_live_ws(dir: &std::path::Path) {
         dm_dt.as_secs_f64() * 1000.0
     );
 
+    // 5. Real persisted 1-on-1 DM throughput (100 senders * 10 persisted DMs = 1,000 DMs -> 2,000 WS frames: Sent + Received)
+    let mut sinks = _sinks;
+    let real_dm_senders = 100usize;
+    let real_dm_each = 10usize;
+    let expected_dm_frames = real_dm_senders * real_dm_each * 2;
+    let base_count = delivered.load(std::sync::atomic::Ordering::Relaxed);
+    let dm_frame_target = base_count + expected_dm_frames;
+
+    let start = Instant::now();
+    let mut real_dm_tasks = Vec::with_capacity(n_users);
+    for (idx, mut sink) in sinks.into_iter().enumerate() {
+        if idx < real_dm_senders {
+            let to_uuid = uuid_for((idx + 1) % n_users);
+            real_dm_tasks.push(tokio::spawn(async move {
+                for k in 0..real_dm_each {
+                    let msg = ClientMessage::SendDirectMessage {
+                        to_uuid: to_uuid.clone(),
+                        text: format!("persisted DM payload #{k} hello friend!"),
+                        nonce: k as u32,
+                    };
+                    let text = serde_json::to_string(&msg).unwrap();
+                    sink.send(Message::Text(text.into())).await.unwrap();
+                }
+                sink
+            }));
+        } else {
+            real_dm_tasks.push(tokio::spawn(async move { sink }));
+        }
+    }
+    sinks = futures_util::future::join_all(real_dm_tasks)
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let wait_start = Instant::now();
+    while delivered.load(std::sync::atomic::Ordering::Relaxed) < dm_frame_target
+        && wait_start.elapsed() < Duration::from_secs(5)
+    {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let real_dm_dt = start.elapsed();
+    let real_dm_got = delivered.load(std::sync::atomic::Ordering::Relaxed) - base_count;
+    let persisted_dm_rate = (real_dm_senders * real_dm_each) as f64 / real_dm_dt.as_secs_f64();
+
+    // 6. Real persisted 10-person Group Chat fan-out (20 groups x 10 members, 5 msgs per group = 100 group msgs -> 1,000 WS frames: 100 Sent + 900 Received)
+    let n_groups = 20usize;
+    let mut group_ids = Vec::with_capacity(n_groups);
+    for g in 0..n_groups {
+        let base_u = g * 10;
+        let gid = format!("{g:032x}");
+        let others: Vec<String> = ((base_u + 1)..(base_u + 10)).map(uuid_for).collect();
+        let _ = app
+            .db
+            .create_group(&gid, &format!("Squad{g}"), &uuid_for(base_u), &others, 1)
+            .unwrap();
+        group_ids.push(gid);
+    }
+    let msgs_per_group = 5usize;
+    let expected_grp_frames = n_groups * msgs_per_group * 10;
+    let base_count = delivered.load(std::sync::atomic::Ordering::Relaxed);
+    let grp_target = base_count + expected_grp_frames;
+
+    let start = Instant::now();
+    let mut grp_tasks = Vec::with_capacity(n_users);
+    for (idx, mut sink) in sinks.into_iter().enumerate() {
+        if idx % 10 == 0 && (idx / 10) < n_groups {
+            let gid = group_ids[idx / 10].clone();
+            grp_tasks.push(tokio::spawn(async move {
+                for k in 0..msgs_per_group {
+                    let msg = ClientMessage::SendGroupMessage {
+                        group_id: gid.clone(),
+                        text: format!("squad message #{k} let's go!"),
+                        nonce: k as u32,
+                    };
+                    let text = serde_json::to_string(&msg).unwrap();
+                    sink.send(Message::Text(text.into())).await.unwrap();
+                }
+                sink
+            }));
+        } else {
+            grp_tasks.push(tokio::spawn(async move { sink }));
+        }
+    }
+    let _sinks: Vec<_> = futures_util::future::join_all(grp_tasks)
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let wait_start = Instant::now();
+    while delivered.load(std::sync::atomic::Ordering::Relaxed) < grp_target
+        && wait_start.elapsed() < Duration::from_secs(5)
+    {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let grp_dt = start.elapsed();
+    let grp_got = delivered.load(std::sync::atomic::Ordering::Relaxed) - base_count;
+    let grp_msg_rate = (n_groups * msgs_per_group) as f64 / grp_dt.as_secs_f64();
+    let grp_frame_rate = grp_got as f64 / grp_dt.as_secs_f64();
+
+    println!(
+        "CHAT_BENCH (persisted SQLite + live WS): dm={persisted_dm_rate:.0} DMs/s (got={real_dm_got}/{expected_dm_frames}, {:.1}ms) | group_10={grp_msg_rate:.0} msgs/s ({grp_frame_rate:.0} frames/s, got={grp_got}/{expected_grp_frames}, {:.1}ms)",
+        real_dm_dt.as_secs_f64() * 1000.0,
+        grp_dt.as_secs_f64() * 1000.0
+    );
+
     drop(_sinks);
     for r in reader_tasks {
         r.abort();

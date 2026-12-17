@@ -851,3 +851,404 @@ async fn unix_domain_socket_serves_health_and_cleans_up_on_shutdown() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn direct_messages_persist_paginate_track_unreads_and_sanitize() {
+    let w = start().await;
+    let (mut a, mut b) = befriend(&w).await;
+    let c = w.connect(CAROL).await;
+
+    // Non-friend DM is rejected with NotFriends.
+    a.send(ClientMessage::SendDirectMessage {
+        to_uuid: hyphen(CAROL.0),
+        text: "stranger".into(),
+        nonce: 1,
+    })
+    .await;
+    let rej = a
+        .until(|m| match m {
+            ServerMessage::DirectMessageRejected { nonce, code, .. } => Some((nonce, code)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(rej, (1, ErrorCode::NotFriends));
+
+    // Minecraft formatting code `§` and control chars are stripped; valid DM succeeds.
+    a.send(ClientMessage::SendDirectMessage {
+        to_uuid: hyphen(BOB.0),
+        text: "  §cHello\r\n Bob!  ".into(),
+        nonce: 2,
+    })
+    .await;
+    let sent = a
+        .until(|m| match m {
+            ServerMessage::DirectMessageSent { message, nonce } => Some((message, nonce)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(sent.1, 2);
+    assert_eq!(sent.0.text, "cHello Bob!");
+    assert!(sent.0.sent_at > 1_000_000_000_000); // Unix ms
+
+    let (recv_msg, from_name) = b
+        .until(|m| match m {
+            ServerMessage::DirectMessageReceived { message, from_name } => {
+                Some((message, from_name))
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(from_name, "Alice");
+    assert_eq!(recv_msg, sent.0);
+
+    // Second message to verify unread counts + history ordering (oldest first).
+    a.send(ClientMessage::SendDirectMessage {
+        to_uuid: hyphen(BOB.0),
+        text: "second".into(),
+        nonce: 3,
+    })
+    .await;
+    let msg2 = a
+        .until(|m| match m {
+            ServerMessage::DirectMessageSent { message, nonce: 3 } => Some(message),
+            _ => None,
+        })
+        .await;
+    let _ = b
+        .until(|m| matches!(m, ServerMessage::DirectMessageReceived { .. }).then_some(()))
+        .await;
+
+    b.send(ClientMessage::RequestUnreadCounts).await;
+    let unread = b
+        .until(|m| match m {
+            ServerMessage::UnreadCounts { unread } => Some(unread),
+            _ => None,
+        })
+        .await;
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].from_uuid, hyphen(ALICE.0));
+    assert_eq!(unread[0].count, 2);
+
+    // Mark up to first message read -> 1 unread left.
+    b.send(ClientMessage::MarkDirectRead {
+        with_uuid: hyphen(ALICE.0),
+        up_to: sent.0.id,
+    })
+    .await;
+    b.send(ClientMessage::RequestUnreadCounts).await;
+    let unread = b
+        .until(|m| match m {
+            ServerMessage::UnreadCounts { unread } => Some(unread),
+            _ => None,
+        })
+        .await;
+    assert_eq!(unread[0].count, 1);
+
+    // History returns oldest-first and supports cursor pagination (`before`).
+    b.send(ClientMessage::RequestDirectHistory {
+        with_uuid: hyphen(ALICE.0),
+        before: None,
+    })
+    .await;
+    let (hist, more) = b
+        .until(|m| match m {
+            ServerMessage::DirectHistory { messages, more, .. } => Some((messages, more)),
+            _ => None,
+        })
+        .await;
+    assert!(!more);
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0].id, sent.0.id);
+    assert_eq!(hist[1].id, msg2.id);
+
+    b.send(ClientMessage::RequestDirectHistory {
+        with_uuid: hyphen(ALICE.0),
+        before: Some(msg2.id),
+    })
+    .await;
+    let (older, more) = b
+        .until(|m| match m {
+            ServerMessage::DirectHistory { messages, more, .. } => Some((messages, more)),
+            _ => None,
+        })
+        .await;
+    assert!(!more);
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0].id, sent.0.id);
+
+    // Rate limiting kicks in after CHAT_MSGS_PER_10S messages.
+    for n in 4..=(eternal_friends::hub::CHAT_MSGS_PER_10S as u32 + 5) {
+        a.send(ClientMessage::SendDirectMessage {
+            to_uuid: hyphen(BOB.0),
+            text: format!("spam {n}"),
+            nonce: n,
+        })
+        .await;
+    }
+    let limited = a
+        .until(|m| match m {
+            ServerMessage::DirectMessageRejected {
+                code: ErrorCode::RateLimited,
+                ..
+            } => Some(()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(limited, ());
+    drop(c);
+}
+
+#[tokio::test]
+async fn group_chats_enforce_max_10_members_fanout_history_and_lifecycle() {
+    let db = Db::in_memory().unwrap();
+    let t = eternal_friends::now();
+    // Create 12 players; player 0 is friends with players 1..=11.
+    let mut tokens = Vec::new();
+    let mut uuids = Vec::new();
+    for i in 0..12usize {
+        let uuid = format!("00000000-0000-4000-8000-{i:012x}");
+        db.upsert_player(&uuid, &format!("GUser{i}")).unwrap();
+        let tok = format!("g-tok-{i}");
+        db.add_session(&eternal_friends::auth::hash_token(&tok), &uuid, t + 3600)
+            .unwrap();
+        uuids.push(uuid);
+        tokens.push(tok);
+    }
+    for i in 1..12usize {
+        db.add_friendship(&uuids[0], &uuids[i], t).unwrap();
+    }
+    let app = App::new(
+        db,
+        Config {
+            session_server: "http://127.0.0.1:1".into(),
+            signing_key: SigningKey::from_bytes(&[3; 32]),
+            relays: Vec::new(),
+            trust_proxy: false,
+        },
+    );
+    let listener = eternal_friends::bind_tcp("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_ws = format!("ws://{addr}");
+    tokio::spawn(async move { eternal_friends::serve(listener, app).await.unwrap() });
+
+    let connect_one = |tok: String| {
+        let base_ws = base_ws.clone();
+        async move {
+            let mut req = format!("{base_ws}/v1/ws").into_client_request().unwrap();
+            req.headers_mut()
+                .insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+            let mut c = Client { ws };
+            assert!(matches!(c.recv().await, ServerMessage::Snapshot { .. }));
+            c
+        }
+    };
+
+    let mut owner = connect_one(tokens[0].clone()).await;
+    let mut member1 = connect_one(tokens[1].clone()).await;
+    let mut member2 = connect_one(tokens[2].clone()).await;
+
+    // Creating a group with 10 other friends (= 11 total) must fail with GroupFull.
+    owner
+        .send(ClientMessage::CreateGroup {
+            name: "TooBig".into(),
+            member_uuids: uuids[1..=10].to_vec(),
+        })
+        .await;
+    assert_eq!(owner.error().await, ErrorCode::GroupFull);
+
+    // Create a 9-member group (owner + 8 friends), then add a 10th, then verify 11th is rejected!
+    owner
+        .send(ClientMessage::CreateGroup {
+            name: "§6Squad\nChat".into(),
+            member_uuids: uuids[1..=8].to_vec(),
+        })
+        .await;
+    let group = owner
+        .until(|m| match m {
+            ServerMessage::GroupUpdated { group } => Some(group),
+            _ => None,
+        })
+        .await;
+    assert_eq!(group.name, "6SquadChat");
+    assert_eq!(group.members.len(), 9);
+    assert_eq!(group.owner_uuid, uuids[0]);
+
+    // Online members immediately receive GroupUpdated.
+    let m1_group = member1
+        .until(|m| match m {
+            ServerMessage::GroupUpdated { group } => Some(group),
+            _ => None,
+        })
+        .await;
+    assert_eq!(m1_group.id, group.id);
+
+    // Adding 10th member succeeds.
+    owner
+        .send(ClientMessage::AddGroupMember {
+            group_id: group.id.clone(),
+            uuid: uuids[9].clone(),
+        })
+        .await;
+    let full_group = owner
+        .until(|m| match m {
+            ServerMessage::GroupUpdated { group } => Some(group),
+            _ => None,
+        })
+        .await;
+    assert_eq!(full_group.members.len(), 10);
+
+    // Adding 11th member MUST fail with GroupFull!
+    owner
+        .send(ClientMessage::AddGroupMember {
+            group_id: group.id.clone(),
+            uuid: uuids[10].clone(),
+        })
+        .await;
+    assert_eq!(owner.error().await, ErrorCode::GroupFull);
+
+    // Group messaging: send, fan-out to other members, unread count, mark read, history.
+    owner
+        .send(ClientMessage::SendGroupMessage {
+            group_id: group.id.clone(),
+            text: "ready for dungeon?".into(),
+            nonce: 9,
+        })
+        .await;
+    let sent = owner
+        .until(|m| match m {
+            ServerMessage::GroupMessageSent { message, nonce: 9 } => Some(message),
+            _ => None,
+        })
+        .await;
+    assert_eq!(sent.text, "ready for dungeon?");
+    assert_eq!(sent.from_name, "GUser0");
+
+    let recv1 = member1
+        .until(|m| match m {
+            ServerMessage::GroupMessageReceived { message } => Some(message),
+            _ => None,
+        })
+        .await;
+    let recv2 = member2
+        .until(|m| match m {
+            ServerMessage::GroupMessageReceived { message } => Some(message),
+            _ => None,
+        })
+        .await;
+    assert_eq!(recv1, sent);
+    assert_eq!(recv2, sent);
+
+    member1.send(ClientMessage::RequestGroupUnreadCounts).await;
+    let gunread = member1
+        .until(|m| match m {
+            ServerMessage::GroupUnreadCounts { unread } => Some(unread),
+            _ => None,
+        })
+        .await;
+    assert_eq!(gunread.len(), 1);
+    assert_eq!(gunread[0].count, 1);
+
+    member1
+        .send(ClientMessage::MarkGroupRead {
+            group_id: group.id.clone(),
+            up_to: sent.id,
+        })
+        .await;
+    member1.send(ClientMessage::RequestGroupUnreadCounts).await;
+    let gunread = member1
+        .until(|m| match m {
+            ServerMessage::GroupUnreadCounts { unread } => Some(unread),
+            _ => None,
+        })
+        .await;
+    assert!(gunread.is_empty());
+
+    member1
+        .send(ClientMessage::RequestGroupHistory {
+            group_id: group.id.clone(),
+            before: None,
+        })
+        .await;
+    let (ghist, gmore) = member1
+        .until(|m| match m {
+            ServerMessage::GroupHistory { messages, more, .. } => Some((messages, more)),
+            _ => None,
+        })
+        .await;
+    assert!(!gmore);
+    assert_eq!(ghist, vec![sent]);
+
+    // Rename (owner succeeds, non-owner fails).
+    member1
+        .send(ClientMessage::RenameGroup {
+            group_id: group.id.clone(),
+            name: "Hijack".into(),
+        })
+        .await;
+    assert_eq!(member1.error().await, ErrorCode::Unavailable);
+
+    owner
+        .send(ClientMessage::RenameGroup {
+            group_id: group.id.clone(),
+            name: "Dungeon Crew".into(),
+        })
+        .await;
+    let renamed = owner
+        .until(|m| match m {
+            ServerMessage::GroupUpdated { group } => Some(group),
+            _ => None,
+        })
+        .await;
+    assert_eq!(renamed.name, "Dungeon Crew");
+
+    // Kick member2 -> member2 receives GroupRemoved and can no longer message the group.
+    owner
+        .send(ClientMessage::KickGroupMember {
+            group_id: group.id.clone(),
+            uuid: uuids[2].clone(),
+        })
+        .await;
+    let kicked_gid = member2
+        .until(|m| match m {
+            ServerMessage::GroupRemoved { group_id } => Some(group_id),
+            _ => None,
+        })
+        .await;
+    assert_eq!(kicked_gid, group.id);
+    member2
+        .send(ClientMessage::SendGroupMessage {
+            group_id: group.id.clone(),
+            text: "still here?".into(),
+            nonce: 10,
+        })
+        .await;
+    let rejected = member2
+        .until(|m| match m {
+            ServerMessage::GroupMessageRejected { nonce: 10, code, .. } => Some(code),
+            _ => None,
+        })
+        .await;
+    assert_eq!(rejected, ErrorCode::NotInGroup);
+
+    // Owner leaves -> ownership automatically transfers to earliest remaining member (`uuids[1]`).
+    owner
+        .send(ClientMessage::LeaveGroup {
+            group_id: group.id.clone(),
+        })
+        .await;
+    let left_gid = owner
+        .until(|m| match m {
+            ServerMessage::GroupRemoved { group_id } => Some(group_id),
+            _ => None,
+        })
+        .await;
+    assert_eq!(left_gid, group.id);
+    let transferred = member1
+        .until(|m| match m {
+            ServerMessage::GroupUpdated { group } if group.owner_uuid == uuids[1] => Some(group),
+            _ => None,
+        })
+        .await;
+    assert_eq!(transferred.owner_uuid, uuids[1]);
+}
