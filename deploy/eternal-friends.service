@@ -17,6 +17,7 @@ LimitNOFILE=262144
 UMask=0077
 RuntimeDirectory=eternal-friends
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 
 # Defense-in-depth sandboxing (seccomp + namespace + filesystem lockdown)
 NoNewPrivileges=true
