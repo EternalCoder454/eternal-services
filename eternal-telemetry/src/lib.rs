@@ -27,8 +27,8 @@ use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderValue, REFERRER_POLICY, WWW_AUTHENTICATE,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderMap, HeaderValue, REFERRER_POLICY,
+    WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -224,7 +224,7 @@ async fn ingest_event(
         }
     };
 
-    let Some(install_id) = event.install_id() else {
+    let Some(install_uuid) = event.install_uuid() else {
         // Unknown kind or unsupported schema: answer 2xx and drop.
         return StatusCode::NO_CONTENT.into_response();
     };
@@ -232,22 +232,16 @@ async fn ingest_event(
     let received_at = now();
     if !app
         .rate_limiter
-        .allow(install_id, event.is_crash(), received_at)
+        .allow(install_uuid, event.is_crash(), received_at)
     {
         // Over rate limit: answer 2xx and drop so the client does not retry forever.
         return StatusCode::NO_CONTENT.into_response();
     }
 
-    let db = Arc::clone(&app.db);
-    let insert = tokio::task::spawn_blocking(move || db.insert_event(&event, received_at)).await;
-    match insert {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Err(e)) => {
-            tracing::error!("failed to store telemetry event: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
+    match app.db.insert_event_async(event, received_at).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
-            tracing::error!("telemetry worker join error: {e}");
+            tracing::error!("failed to store telemetry event: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -289,10 +283,24 @@ async fn admin_summary(
             .into_response();
     }
 
-    let db = Arc::clone(&app.db);
     let ts = now();
-    match tokio::task::spawn_blocking(move || db.admin_summary(ts)).await {
-        Ok(Ok(summary)) => (StatusCode::OK, Json(summary)).into_response(),
+    if let Some(cached) = app.db.cached_summary_json(ts) {
+        return (
+            StatusCode::OK,
+            [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            cached,
+        )
+            .into_response();
+    }
+
+    let db = Arc::clone(&app.db);
+    match tokio::task::spawn_blocking(move || db.admin_summary_json(ts)).await {
+        Ok(Ok(bytes)) => (
+            StatusCode::OK,
+            [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            bytes,
+        )
+            .into_response(),
         Ok(Err(e)) => {
             tracing::error!("admin summary query failed: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

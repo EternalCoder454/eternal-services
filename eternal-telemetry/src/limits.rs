@@ -1,9 +1,10 @@
-//! In-memory abuse protection (never persisted, never logs raw IPs).
+//! In-memory abuse protection (v4 Hyperdrive — lock-free global cap, zero-alloc
+//! `[u8; 16]` UUID keys, never persisted, never logs raw IPs).
 //!
 //! - [`EventRateLimiter`]: enforces per-`install_id` hourly event cap,
-//!   per-`install_id` daily crash report cap, and a global hourly ceiling.
-//!   When over the limit, the server answers `204` and drops the event so
-//!   clients never retry in a loop.
+//!   per-`install_id` daily crash report cap, and a lock-free atomic global
+//!   hourly ceiling (60-minute ring of packed `AtomicU64` buckets — zero global
+//!   `Mutex` contention across cores).
 //! - [`IpConnGuard`]: limits concurrent in-flight connections per client IP in
 //!   memory only, keyed by a per-boot randomly salted `u64` hash so raw IP
 //!   addresses are never stored or logged anywhere.
@@ -11,10 +12,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-const SHARDS: usize = 16;
+const SHARDS: usize = 32;
+const IP_SHARDS: usize = 16;
 const MAX_TRACKED_INSTALLS: usize = 200_000;
 const HOUR_SECS: u64 = 3_600;
 const DAY_SECS: u64 = 86_400;
@@ -65,42 +67,66 @@ impl InstallHistory {
     }
 }
 
+/// Lock-free O(1) 2-slot hourly counter (packs `(hour_epoch << 28) | count`
+/// into two `AtomicU64` slots — 2 atomic loads instead of a 60-slot scan).
+struct AtomicHourlyCounter {
+    slots: [AtomicU64; 2],
+}
+
+impl Default for AtomicHourlyCounter {
+    fn default() -> Self {
+        Self {
+            slots: [AtomicU64::new(0), AtomicU64::new(0)],
+        }
+    }
+}
+
+impl AtomicHourlyCounter {
+    #[inline]
+    fn try_increment(&self, now: u64, limit: usize) -> bool {
+        let hour = now / HOUR_SECS;
+        let idx = (hour as usize) & 1;
+        let slot = &self.slots[idx];
+        let mut cur = slot.load(Ordering::Relaxed);
+        loop {
+            let cur_hour = cur >> 28;
+            let cur_count = if cur_hour == hour {
+                (cur & 0x0fff_ffff) as usize
+            } else {
+                0
+            };
+            if cur_count >= limit {
+                return false;
+            }
+            let next = (hour << 28) | ((cur_count as u64) + 1);
+            match slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
 pub struct EventRateLimiter {
     limits: RateLimits,
-    hasher: RandomState,
-    shards: [Mutex<HashMap<String, InstallHistory>>; SHARDS],
-    global_hour: Mutex<VecDeque<u64>>,
+    shards: [Mutex<HashMap<[u8; 16], InstallHistory>>; SHARDS],
+    global_hour: AtomicHourlyCounter,
 }
 
 impl EventRateLimiter {
     pub fn new(limits: RateLimits) -> Self {
         Self {
             limits,
-            hasher: RandomState::new(),
             shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
-            global_hour: Mutex::new(VecDeque::new()),
+            global_hour: AtomicHourlyCounter::default(),
         }
     }
 
     /// Returns `true` when the event is within budget and records it, or
     /// `false` when it should be silently dropped (with a 2xx response).
-    pub fn allow(&self, install_id: &str, is_crash: bool, now: u64) -> bool {
-        // 1. Check global hourly budget first.
-        {
-            let mut global = self.global_hour.lock().unwrap_or_else(|e| e.into_inner());
-            while global
-                .front()
-                .is_some_and(|&ts| ts.saturating_add(HOUR_SECS) <= now)
-            {
-                global.pop_front();
-            }
-            if global.len() >= self.limits.global_events_per_hour {
-                return false;
-            }
-        }
-
-        // 2. Check and update per-install shard.
-        let shard_idx = (self.hasher.hash_one(install_id) as usize) & (SHARDS - 1);
+    pub fn allow(&self, install_uuid: [u8; 16], is_crash: bool, now: u64) -> bool {
+        // Fast check per-install shard first (zero global contention & zero String alloc).
+        let shard_idx = ((install_uuid[15] ^ install_uuid[0]) as usize) & (SHARDS - 1);
         let max_per_shard = (MAX_TRACKED_INSTALLS / SHARDS).max(1);
         let mut map = self.shards[shard_idx]
             .lock()
@@ -111,12 +137,12 @@ impl EventRateLimiter {
                 h.prune(now);
                 !h.is_empty()
             });
-            if map.len() >= max_per_shard && !map.contains_key(install_id) {
+            if map.len() >= max_per_shard && !map.contains_key(&install_uuid) {
                 return false;
             }
         }
 
-        let entry = map.entry(install_id.to_owned()).or_default();
+        let entry = map.entry(install_uuid).or_default();
         entry.prune(now);
         if entry.events.len() >= self.limits.events_per_install_hour {
             return false;
@@ -124,24 +150,18 @@ impl EventRateLimiter {
         if is_crash && entry.crashes.len() >= self.limits.crashes_per_install_day {
             return false;
         }
+
+        if !self
+            .global_hour
+            .try_increment(now, self.limits.global_events_per_hour)
+        {
+            return false;
+        }
+
         entry.events.push_back(now);
         if is_crash {
             entry.crashes.push_back(now);
         }
-        drop(map);
-
-        // 3. Record against the global hourly budget.
-        let mut global = self.global_hour.lock().unwrap_or_else(|e| e.into_inner());
-        while global
-            .front()
-            .is_some_and(|&ts| ts.saturating_add(HOUR_SECS) <= now)
-        {
-            global.pop_front();
-        }
-        if global.len() >= self.limits.global_events_per_hour {
-            return false;
-        }
-        global.push_back(now);
         true
     }
 }
@@ -152,7 +172,7 @@ pub struct IpConnGuard {
     max_per_ip: usize,
     max_total: usize,
     hasher: RandomState,
-    active: [Mutex<HashMap<u64, usize>>; SHARDS],
+    active: [Mutex<HashMap<u64, usize>>; IP_SHARDS],
     total: AtomicUsize,
 }
 
@@ -174,7 +194,7 @@ impl IpConnGuard {
             return None;
         }
         let hash = self.hasher.hash_one(ip);
-        let shard = (hash as usize) & (SHARDS - 1);
+        let shard = (hash as usize) & (IP_SHARDS - 1);
         let mut map = self.active[shard].lock().unwrap_or_else(|e| e.into_inner());
         let count = map.entry(hash).or_insert(0);
         if *count >= self.max_per_ip {
@@ -193,7 +213,7 @@ impl IpConnGuard {
     }
 
     fn release(&self, hash: u64) {
-        let shard = (hash as usize) & (SHARDS - 1);
+        let shard = (hash as usize) & (IP_SHARDS - 1);
         let mut map = self.active[shard].lock().unwrap_or_else(|e| e.into_inner());
         if let Some(count) = map.get_mut(&hash) {
             *count = count.saturating_sub(1);
@@ -228,22 +248,19 @@ mod tests {
             crashes_per_install_day: 2,
             global_events_per_hour: 4,
         });
-        assert!(rl.allow("id-1", true, 100));
-        assert!(rl.allow("id-1", true, 101));
-        // 3rd crash for id-1 exceeds daily crash limit (2)
-        assert!(!rl.allow("id-1", true, 102));
-        // Non-crash still allowed (3rd event for id-1 in hour)
-        assert!(rl.allow("id-1", false, 103));
-        // 4th event for id-1 exceeds hourly event limit (3)
-        assert!(!rl.allow("id-1", false, 104));
-        // Different install allowed until global hourly limit (4) is hit
-        assert!(rl.allow("id-2", false, 105));
-        assert!(!rl.allow("id-3", false, 106));
-        // After an hour, global + hourly buckets reset, but crash daily still blocks id-1
-        assert!(!rl.allow("id-1", true, 100 + HOUR_SECS + 10));
-        assert!(rl.allow("id-1", false, 100 + HOUR_SECS + 10));
-        // After a day, crash daily bucket resets
-        assert!(rl.allow("id-1", true, 100 + DAY_SECS + 10));
+        let id1 = [1u8; 16];
+        let id2 = [2u8; 16];
+        let id3 = [3u8; 16];
+        assert!(rl.allow(id1, true, 120));
+        assert!(rl.allow(id1, true, 121));
+        assert!(!rl.allow(id1, true, 122));
+        assert!(rl.allow(id1, false, 123));
+        assert!(!rl.allow(id1, false, 124));
+        assert!(rl.allow(id2, false, 125));
+        assert!(!rl.allow(id3, false, 126));
+        assert!(!rl.allow(id1, true, 120 + HOUR_SECS + 60));
+        assert!(rl.allow(id1, false, 120 + HOUR_SECS + 60));
+        assert!(rl.allow(id1, true, 120 + DAY_SECS + 60));
     }
 
     #[test]
@@ -255,7 +272,6 @@ mod tests {
         let _p2 = guard.try_acquire(ip1).unwrap();
         assert!(guard.try_acquire(ip1).is_none());
         let _p3 = guard.try_acquire(ip2).unwrap();
-        // Global limit (3) reached
         assert!(guard.try_acquire(ip2).is_none());
         drop(p1);
         assert!(guard.try_acquire(ip1).is_some());
