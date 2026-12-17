@@ -95,12 +95,20 @@ mod tests {
     #[test]
     fn prunes_expired_keys_when_shard_exceeds_cap() {
         let limiter = RateLimiter::new(1, 10, SHARDS * 2);
-        for i in 0..64u64 {
-            let _ = limiter.check(i, 1);
+        let idx = limiter.shard_index(&999);
+        // Insert keys that land in the same shard as `999` until it exceeds cap (2).
+        let mut inserted = 0;
+        for i in 0..1024u64 {
+            if limiter.shard_index(&i) == idx {
+                let _ = limiter.check(i, 1);
+                inserted += 1;
+                if inserted == 4 {
+                    break;
+                }
+            }
         }
         // After t=50 every earlier key is expired and evicted on next check.
         assert!(limiter.check(999, 50));
-        let idx = limiter.shard_index(&999);
         assert_eq!(limiter.shards[idx].lock().unwrap().len(), 1);
     }
 }

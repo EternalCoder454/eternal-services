@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -47,7 +47,7 @@ const WS_MAX_WRITE_BUFFER: usize = 32 * 1024;
 /// Maximum queued outbound frames per connection before backpressure drops frames.
 const OUTBOUND_CAPACITY: usize = 256;
 /// Maximum frames fed into the WebSocket write buffer before flushing once.
-const WRITE_BATCH_MAX: usize = 32;
+const WRITE_BATCH_MAX: usize = 64;
 /// Messages a player may send per 10 seconds.
 const MESSAGES_PER_10S: usize = 60;
 /// Chat messages (DM + group) a player may send per 10 seconds.
@@ -94,12 +94,18 @@ struct Online {
     username: String,
     state: Mutex<UserState>,
     dropped_frames: AtomicU32,
+    kicked: AtomicBool,
     kick: Notify,
 }
 
 impl Online {
     fn lock_state(&self) -> std::sync::MutexGuard<'_, UserState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn kick_now(&self) {
+        self.kicked.store(true, Ordering::Release);
+        self.kick.notify_one();
     }
 
     fn try_send_frame(&self, frame: Utf8Bytes) {
@@ -111,7 +117,7 @@ impl Online {
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 if self.dropped_frames.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_DROPPED_FRAMES {
-                    self.kick.notify_one();
+                    self.kick_now();
                 }
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
@@ -708,6 +714,7 @@ async fn connection(app: Arc<App>, uuid: PlayerId, _lease: IpLease, mut socket: 
             invites_sent: VecDeque::new(),
         }),
         dropped_frames: AtomicU32::new(0),
+        kicked: AtomicBool::new(false),
         kick: Notify::new(),
     });
     let old = app.hub.online.insert(uuid.clone(), Arc::clone(&entry));
@@ -715,7 +722,7 @@ async fn connection(app: Arc<App>, uuid: PlayerId, _lease: IpLease, mut socket: 
         if let Some(frame) = encode(&error(ErrorCode::Unavailable, "signed in elsewhere")) {
             old.try_send_frame(frame);
         }
-        old.kick.notify_one();
+        old.kick_now();
     }
     tracing::info!(%uuid, conn, "connected");
 
@@ -727,14 +734,15 @@ async fn connection(app: Arc<App>, uuid: PlayerId, _lease: IpLease, mut socket: 
     let (status, activity) = visible(initial_privacy, &initial_activity);
     broadcast_presence_to(&app.hub, &uuid, &friend_uuids, status, activity);
 
-    // Single-task event loop: eliminates `socket.split()` BiLock and halves Tokio tasks.
+    // Single-task event loop: eliminates `socket.split()` BiLock, halves Tokio
+    // tasks, checks idle timeout on the 30s ping tick (zero per-frame timer
+    // churn!), and dispatches chat writes through the group-commit DB writer.
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     let mut last_rx = tokio::time::Instant::now();
     let mut bad_frames = 0u32;
 
     loop {
-        let idle_deadline = last_rx + IDLE_LIMIT;
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => break,
@@ -763,8 +771,8 @@ async fn connection(app: Arc<App>, uuid: PlayerId, _lease: IpLease, mut socket: 
             frame = socket.next() => {
                 let Some(Ok(frame)) = frame else { break };
                 last_rx = tokio::time::Instant::now();
-                // A newer connection took over.
-                if app.hub.online.get(&uuid).is_none_or(|o| o.conn != conn) {
+                // 1ns lock-free check if a newer connection took over.
+                if entry.kicked.load(Ordering::Acquire) {
                     break;
                 }
                 match frame {
@@ -785,7 +793,7 @@ async fn connection(app: Arc<App>, uuid: PlayerId, _lease: IpLease, mut socket: 
                                 continue;
                             }
                         };
-                        if let Err(e) = handle_with_entry(&app, &uuid, Some(&entry), msg) {
+                        if let Err(e) = handle_ws_message(&app, &uuid, &entry, msg).await {
                             tracing::error!(%uuid, "handling a message: {e}");
                             if let Some(frame) =
                                 encode(&error(ErrorCode::Internal, "server error"))
@@ -799,11 +807,13 @@ async fn connection(app: Arc<App>, uuid: PlayerId, _lease: IpLease, mut socket: 
                 }
             }
             _ = ping.tick() => {
+                if last_rx.elapsed() >= IDLE_LIMIT {
+                    break;
+                }
                 if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
             }
-            _ = tokio::time::sleep_until(idle_deadline) => break,
         }
     }
 
@@ -817,6 +827,156 @@ async fn connection(app: Arc<App>, uuid: PlayerId, _lease: IpLease, mut socket: 
     }
     let _ = tokio::time::timeout(Duration::from_millis(200), socket.close()).await;
     tracing::info!(%uuid, conn, "disconnected");
+}
+
+/// Async WebSocket message dispatcher: routes hot-path persisted chat messages
+/// (`SendDirectMessage` and `SendGroupMessage`) through `Db`'s group-commit
+/// writer so concurrent chat bursts commit in one WAL transaction without
+/// blocking Tokio workers; all other commands delegate directly to
+/// `handle_with_entry`.
+async fn handle_ws_message(
+    app: &App,
+    me: &str,
+    entry: &Online,
+    msg: ClientMessage,
+) -> rusqlite::Result<()> {
+    match msg {
+        ClientMessage::SendDirectMessage {
+            to_uuid,
+            text,
+            nonce,
+        } => {
+            let t = now();
+            if !check_ws_rate(entry, t) {
+                return Ok(());
+            }
+            let reject = |code: ErrorCode, msg: &str| -> rusqlite::Result<()> {
+                if let Some(frame) = encode(&ServerMessage::DirectMessageRejected {
+                    nonce,
+                    code,
+                    message: msg.to_owned(),
+                }) {
+                    entry.try_send_frame(frame);
+                }
+                Ok(())
+            };
+            if !valid_uuid(&to_uuid) || to_uuid == me {
+                return reject(ErrorCode::BadMessage, "invalid recipient");
+            }
+            if !app.hub.chat_limiter.check(me.to_owned(), t) {
+                return reject(ErrorCode::RateLimited, "slow down");
+            }
+            let is_friend = entry.lock_state().friends.iter().any(|u| u == &to_uuid);
+            if !is_friend {
+                let code = match app.db.relation(me, &to_uuid)? {
+                    Relation::Blocking => ErrorCode::Blocked,
+                    _ => ErrorCode::NotFriends,
+                };
+                let msg = if code == ErrorCode::Blocked {
+                    "unblock them first"
+                } else {
+                    "only friends can be messaged"
+                };
+                return reject(code, msg);
+            }
+            let text = match sanitize_chat_text(&text) {
+                Ok(s) => s,
+                Err(msg) => return reject(ErrorCode::BadMessage, msg),
+            };
+            let from_name = resolve_username(app, me, Some(entry))?;
+            let dm = app
+                .db
+                .add_direct_message_async(me.to_owned(), to_uuid.clone(), text, now_ms())
+                .await?;
+            if let Some(frame) = encode(&ServerMessage::DirectMessageSent {
+                message: dm.clone(),
+                nonce,
+            }) {
+                entry.try_send_frame(frame);
+            }
+            app.hub.send(
+                &to_uuid,
+                ServerMessage::DirectMessageReceived {
+                    message: dm,
+                    from_name,
+                },
+            );
+            Ok(())
+        }
+        ClientMessage::SendGroupMessage {
+            group_id,
+            text,
+            nonce,
+        } => {
+            let t = now();
+            if !check_ws_rate(entry, t) {
+                return Ok(());
+            }
+            let reject = |code: ErrorCode, msg: &str| -> rusqlite::Result<()> {
+                if let Some(frame) = encode(&ServerMessage::GroupMessageRejected {
+                    group_id: group_id.clone(),
+                    nonce,
+                    code,
+                    message: msg.to_owned(),
+                }) {
+                    entry.try_send_frame(frame);
+                }
+                Ok(())
+            };
+            if !valid_room_id(&group_id) {
+                return reject(ErrorCode::BadMessage, "invalid group id");
+            }
+            if !app.hub.chat_limiter.check(me.to_owned(), t) {
+                return reject(ErrorCode::RateLimited, "slow down");
+            }
+            let Some(members) = cached_group_members(app, &group_id)? else {
+                return reject(ErrorCode::NotInGroup, "group not found");
+            };
+            if !members.iter().any(|u| u == me) {
+                return reject(ErrorCode::NotInGroup, "you are not in that group");
+            }
+            let text = match sanitize_chat_text(&text) {
+                Ok(s) => s,
+                Err(msg) => return reject(ErrorCode::BadMessage, msg),
+            };
+            let from_name = resolve_username(app, me, Some(entry))?;
+            let gm = app
+                .db
+                .add_group_message_async(group_id, me.to_owned(), from_name, text, now_ms())
+                .await?;
+            if let Some(frame) = encode(&ServerMessage::GroupMessageSent {
+                message: gm.clone(),
+                nonce,
+            }) {
+                entry.try_send_frame(frame);
+            }
+            if let Some(frame) = encode(&ServerMessage::GroupMessageReceived { message: gm }) {
+                for u in members.iter() {
+                    if u != me {
+                        app.hub.send_frame(u, frame.clone());
+                    }
+                }
+            }
+            Ok(())
+        }
+        other => handle_with_entry(app, me, Some(entry), other),
+    }
+}
+
+fn check_ws_rate(o: &Online, t: u64) -> bool {
+    let mut st = o.lock_state();
+    while st.recent.front().is_some_and(|&s| s + 10 <= t) {
+        st.recent.pop_front();
+    }
+    if st.recent.len() >= MESSAGES_PER_10S {
+        drop(st);
+        if let Some(frame) = encode(&error(ErrorCode::RateLimited, "slow down")) {
+            o.try_send_frame(frame);
+        }
+        return false;
+    }
+    st.recent.push_back(t);
+    true
 }
 
 /// Handles one message from `me`; errors the player should see are sent here,

@@ -10,21 +10,263 @@
 //! - In-memory test databases share the single connection transparently.
 
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use eternal_friends_proto::{
     DirectMessage, GroupInfo, GroupMessage, GroupUnreadCount, MAX_GROUP_MEMBERS,
     MAX_GROUPS_PER_PLAYER, Player, PlayerId, Privacy, UnreadCount,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use tokio::sync::oneshot;
 
 const READER_POOL_SIZE: usize = 4;
+const CHAT_BATCH_MAX: usize = 512;
+
+enum ChatOp {
+    Direct {
+        from_uuid: String,
+        to_uuid: String,
+        text: String,
+        sent_at: u64,
+        reply: oneshot::Sender<rusqlite::Result<DirectMessage>>,
+    },
+    Group {
+        group_id: String,
+        from_uuid: String,
+        from_name: String,
+        text: String,
+        sent_at: u64,
+        reply: oneshot::Sender<rusqlite::Result<GroupMessage>>,
+    },
+}
+
+#[derive(Default)]
+struct ChatQueue {
+    ops: Vec<ChatOp>,
+    closed: bool,
+}
+
+/// Group-commit SQLite writer for chat messages (`direct_messages` and
+/// `group_messages`). A single message commits immediately (zero added wait);
+/// concurrent bursts coalesce up to 512 inserts into ONE `BEGIN IMMEDIATE`
+/// WAL transaction while preserving 100% SQLite ACID durability before acks.
+struct ChatBatcher {
+    queue: Arc<(Mutex<ChatQueue>, Condvar)>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ChatBatcher {
+    fn spawn(writer: Arc<Mutex<Connection>>) -> Self {
+        let queue = Arc::new((Mutex::new(ChatQueue::default()), Condvar::new()));
+        let q_clone = Arc::clone(&queue);
+        let handle = std::thread::Builder::new()
+            .name("friends-chat-commit".into())
+            .spawn(move || {
+                let mut batch: Vec<ChatOp> = Vec::with_capacity(CHAT_BATCH_MAX);
+                loop {
+                    {
+                        let (lock, cvar) = &*q_clone;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.ops.is_empty() && !st.closed {
+                            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if st.ops.is_empty() && st.closed {
+                            break;
+                        }
+                        let take = st.ops.len().min(CHAT_BATCH_MAX);
+                        batch.extend(st.ops.drain(..take));
+                    }
+                    commit_chat_batch(&writer, &mut batch);
+                    batch.clear();
+                }
+            })
+            .expect("spawn chat group-commit thread");
+        Self {
+            queue,
+            thread: Mutex::new(Some(handle)),
+        }
+    }
+
+    fn enqueue(&self, op: ChatOp) {
+        let (lock, cvar) = &*self.queue;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = st.ops.is_empty();
+        st.ops.push(op);
+        drop(st);
+        if was_empty {
+            cvar.notify_one();
+        }
+    }
+
+    fn shutdown(&self) {
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ChatBatcher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn commit_chat_batch(writer: &Mutex<Connection>, batch: &mut Vec<ChatOp>) {
+    enum Committed {
+        Direct(DirectMessage, oneshot::Sender<rusqlite::Result<DirectMessage>>),
+        Group(GroupMessage, oneshot::Sender<rusqlite::Result<GroupMessage>>),
+    }
+
+    let mut conn = writer.lock().unwrap_or_else(|e| e.into_inner());
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(e) => {
+            let msg = e.to_string();
+            for op in batch.drain(..) {
+                let err = rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some(msg.clone()),
+                );
+                match op {
+                    ChatOp::Direct { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    ChatOp::Group { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            return;
+        }
+    };
+
+    let mut pending_replies: Vec<Committed> = Vec::with_capacity(batch.len());
+    for op in batch.drain(..) {
+        match op {
+            ChatOp::Direct {
+                from_uuid,
+                to_uuid,
+                text,
+                sent_at,
+                reply,
+            } => {
+                let (a, b) = pair(&from_uuid, &to_uuid);
+                let res = (|| -> rusqlite::Result<u64> {
+                    let mut st = tx.prepare_cached(
+                        "INSERT INTO direct_messages (conv_a, conv_b, from_uuid, to_uuid, text, sent_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?;
+                    st.execute(params![a, b, from_uuid, to_uuid, text, sent_at as i64])?;
+                    Ok(tx.last_insert_rowid() as u64)
+                })();
+                match res {
+                    Ok(id) => pending_replies.push(Committed::Direct(
+                        DirectMessage {
+                            id,
+                            from_uuid,
+                            to_uuid,
+                            text,
+                            sent_at,
+                        },
+                        reply,
+                    )),
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            ChatOp::Group {
+                group_id,
+                from_uuid,
+                from_name,
+                text,
+                sent_at,
+                reply,
+            } => {
+                let res = (|| -> rusqlite::Result<u64> {
+                    let mut st = tx.prepare_cached(
+                        "INSERT INTO group_messages (group_id, from_uuid, from_name, text, sent_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )?;
+                    st.execute(params![
+                        group_id,
+                        from_uuid,
+                        from_name,
+                        text,
+                        sent_at as i64
+                    ])?;
+                    Ok(tx.last_insert_rowid() as u64)
+                })();
+                match res {
+                    Ok(id) => pending_replies.push(Committed::Group(
+                        GroupMessage {
+                            id,
+                            group_id,
+                            from_uuid,
+                            from_name,
+                            text,
+                            sent_at,
+                        },
+                        reply,
+                    )),
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+        }
+    }
+
+    match tx.commit() {
+        Ok(()) => {
+            for item in pending_replies {
+                match item {
+                    Committed::Direct(dm, reply) => {
+                        let _ = reply.send(Ok(dm));
+                    }
+                    Committed::Group(gm, reply) => {
+                        let _ = reply.send(Ok(gm));
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            for item in pending_replies {
+                let err = rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some(msg.clone()),
+                );
+                match item {
+                    Committed::Direct(_, reply) => {
+                        let _ = reply.send(Err(err));
+                    }
+                    Committed::Group(_, reply) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub struct Db {
-    writer: Mutex<Connection>,
+    writer: Arc<Mutex<Connection>>,
     readers: Vec<Mutex<Connection>>,
     next_reader: AtomicUsize,
+    chat_batcher: ChatBatcher,
 }
 
 /// How two players relate, seen from the first.
@@ -192,20 +434,26 @@ impl Db {
         for _ in 0..READER_POOL_SIZE {
             readers.push(Mutex::new(open_reader(path)?));
         }
+        let writer = Arc::new(Mutex::new(writer));
+        let chat_batcher = ChatBatcher::spawn(Arc::clone(&writer));
         Ok(Self {
-            writer: Mutex::new(writer),
+            writer,
             readers,
             next_reader: AtomicUsize::new(0),
+            chat_batcher,
         })
     }
 
     pub fn in_memory() -> rusqlite::Result<Self> {
         let writer = Connection::open_in_memory()?;
         configure_writer(&writer)?;
+        let writer = Arc::new(Mutex::new(writer));
+        let chat_batcher = ChatBatcher::spawn(Arc::clone(&writer));
         Ok(Self {
-            writer: Mutex::new(writer),
+            writer,
             readers: Vec::new(),
             next_reader: AtomicUsize::new(0),
+            chat_batcher,
         })
     }
 
@@ -235,12 +483,66 @@ impl Db {
     }
 
     /// Runs a truncating WAL checkpoint for clean shutdown.
+    /// Drains any pending group-commit chat writes first so nothing is lost.
     /// Returns `(busy, log_frames, checkpointed_frames)`.
     pub fn checkpoint(&self) -> rusqlite::Result<(i64, i64, i64)> {
+        self.chat_batcher.shutdown();
         self.write()
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
+    }
+
+    /// Async group-committed direct message insert (batches concurrent writes
+    /// into a single SQLite WAL transaction without blocking Tokio workers).
+    pub async fn add_direct_message_async(
+        &self,
+        from_uuid: String,
+        to_uuid: String,
+        text: String,
+        sent_at: u64,
+    ) -> rusqlite::Result<DirectMessage> {
+        let (tx, rx) = oneshot::channel();
+        self.chat_batcher.enqueue(ChatOp::Direct {
+            from_uuid,
+            to_uuid,
+            text,
+            sent_at,
+            reply: tx,
+        });
+        rx.await.unwrap_or_else(|_| {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+                Some("chat writer stopped".into()),
+            ))
+        })
+    }
+
+    /// Async group-committed group chat message insert (batches concurrent
+    /// writes into a single SQLite WAL transaction without blocking Tokio workers).
+    pub async fn add_group_message_async(
+        &self,
+        group_id: String,
+        from_uuid: String,
+        from_name: String,
+        text: String,
+        sent_at: u64,
+    ) -> rusqlite::Result<GroupMessage> {
+        let (tx, rx) = oneshot::channel();
+        self.chat_batcher.enqueue(ChatOp::Group {
+            group_id,
+            from_uuid,
+            from_name,
+            text,
+            sent_at,
+            reply: tx,
+        });
+        rx.await.unwrap_or_else(|_| {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+                Some("chat writer stopped".into()),
+            ))
+        })
     }
 
     /// Records a signed-in player; a name change on Mojang's side updates it.
